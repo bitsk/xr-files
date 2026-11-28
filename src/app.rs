@@ -7,6 +7,7 @@ use crate::{
         UndoRecord, TRASH_URI,
     },
     icons::{icon_slot_for_kind, UiIcon, BUILTIN_ICON_COUNT},
+    layout::{self, Header, Rect},
     preview::{AsyncPreviewer, MeshVertex, MipmappedRgba},
     renderer::THUMB_LAYERS,
     simd::{self, SoaAabbBatch},
@@ -53,7 +54,7 @@ fn qk_rgba(r: u8, g: u8, b: u8, a: f32) -> [f32; 4] {
 }
 
 fn col_card_surface() -> [f32; 4] {
-    qk_rgba(255, 255, 255, 0.80)
+    qk_rgba(247, 249, 252, 0.96)
 }
 fn col_card_hover() -> [f32; 4] {
     qk_rgba(255, 255, 255, 0.95)
@@ -62,7 +63,7 @@ fn col_card_selected() -> [f32; 4] {
     qk_rgba(232, 243, 255, 0.94)
 }
 fn col_orb_idle() -> [f32; 4] {
-    qk_rgba(255, 255, 255, 0.56)
+    qk_rgba(247, 249, 252, 0.92)
 }
 fn col_kylin_blue() -> [f32; 4] {
     qk_rgba(55, 144, 250, 0.95)
@@ -77,7 +78,7 @@ fn col_pure_white() -> [f32; 4] {
     [1.0, 1.0, 1.0, 1.0]
 }
 fn col_rim_luminous() -> [f32; 4] {
-    [1.0, 1.0, 1.0, 0.78]
+    [1.0, 1.0, 1.0, 0.24]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -329,7 +330,6 @@ pub struct SpatialFilesApp {
     press_hold: [Option<PressHold>; 2],
     hit_layer: InputLayer,
     control_lifts: Vec<f32>,
-    path_pill_width: f32,
     pending_haptics: [Option<HapticEvent>; 2],
 
     start_instant: Instant,
@@ -418,7 +418,6 @@ impl SpatialFilesApp {
             press_hold: [None, None],
             hit_layer: InputLayer::Shelf,
             control_lifts: Vec::new(),
-            path_pill_width: 0.60,
             press_lock_recoveries: 0,
             pending_haptics: [None, None],
             start_instant: now,
@@ -513,14 +512,6 @@ impl SpatialFilesApp {
             || self.radial_menu.is_some()
             || self.hovered_hit.iter().any(Option::is_some)
             || self.control_lifts.iter().any(|lift| *lift > 0.0002)
-            || (self.path_pill_width
-                - if self.prompt_mode.is_some() {
-                    0.68
-                } else {
-                    0.60
-                })
-            .abs()
-                > 0.0002
     }
 
     pub fn status_snapshot(&self) -> StatusSnapshot {
@@ -1039,12 +1030,6 @@ impl SpatialFilesApp {
                 *lift = target;
             }
         }
-        let path_width = if self.prompt_mode.is_some() {
-            0.68
-        } else {
-            0.60
-        };
-        self.path_pill_width += (path_width - self.path_pill_width) * spring;
         self.hit_batch.clear();
         self.hit_actions.clear();
         self.hit_layer = InputLayer::Shelf;
@@ -1066,6 +1051,15 @@ impl SpatialFilesApp {
             }
         }
         self.emit_pocket(&mut scene, &pose, glyphs);
+        if self.quick_look_open || self.radial_menu.is_some() {
+            for quad in &mut scene.quads {
+                quad.fill_color[3] *= 0.24;
+                quad.border_color[3] *= 0.24;
+            }
+            for vertex in &mut scene.solid_vertices {
+                vertex.color[3] *= 0.24;
+            }
+        }
         if self.quick_look_open {
             self.hit_layer = InputLayer::QuickLook;
             self.emit_quick_look(&mut scene, &pose, glyphs);
@@ -1420,14 +1414,26 @@ impl SpatialFilesApp {
         let distance = hit
             .map(|p| vec3_len(vec3_sub(p, ctrl.aim_origin)))
             .unwrap_or(1.24);
-        let anchor = vec3_add(
+        let mut anchor = vec3_add(
             ctrl.aim_origin,
             vec3_scale(ctrl.aim_dir, (distance - 0.12).max(0.35)),
         );
+        let stage = self.main_pose(
+            &[EyeView {
+                position: eye,
+                ..EyeView::default()
+            }; 2],
+        );
+        let q = stage.orientation;
+        let inverse = [-q[0], -q[1], -q[2], q[3]];
+        let mut local = quat_rotate_vec3(inverse, vec3_sub(anchor, stage.position));
+        local[0] = local[0].clamp(-0.59, 0.59);
+        local[1] = local[1].clamp(-0.25, 0.25);
+        anchor = local_world(&stage, local);
         self.radial_menu = Some(RadialMenuState {
             hand,
             anchor_world: anchor,
-            center_ray_dir: ctrl.aim_dir,
+            center_ray_dir: vec3_normalize(vec3_sub(anchor, ctrl.aim_origin)),
             opened_at: now,
             latched_open: false,
             active_sector: None,
@@ -1667,12 +1673,27 @@ impl SpatialFilesApp {
             [diameter * 0.5, diameter * 0.5, 0.022],
             action,
         );
+        self.draw_orb(scene, panel, at, diameter, icon, active, index, 0.028);
+        index
+    }
+
+    fn draw_orb(
+        &mut self,
+        scene: &mut FrameScene,
+        panel: &Pose3D,
+        at: [f32; 3],
+        diameter: f32,
+        icon: UiIcon,
+        active: bool,
+        index: usize,
+        lift_limit: f32,
+    ) {
         let hover = self.is_hit_hovered(index);
         let mut position = at;
         if index != usize::MAX {
             self.control_lifts
                 .resize(self.control_lifts.len().max(index + 1), 0.0);
-            position[2] += self.control_lifts[index];
+            position[2] += self.control_lifts[index].min(lift_limit);
         }
         if hover {
             push_panel_glass(
@@ -1718,25 +1739,42 @@ impl SpatialFilesApp {
                 col_ink_navy()
             },
         );
-        index
+    }
+
+    fn emit_inline_control(
+        &mut self,
+        scene: &mut FrameScene,
+        panel: &Pose3D,
+        rect: Rect,
+        icon: UiIcon,
+        action: HitAction,
+    ) {
+        let at = rect.at(0.032);
+        let hit = self.register_hit(
+            local_world(panel, at),
+            [rect.size[0] * 0.5, rect.size[1] * 0.5, 0.022],
+            action,
+        );
+        self.draw_orb(scene, panel, at, 0.052, icon, false, hit, 0.008);
     }
 
     fn emit_ornaments(&mut self, scene: &mut FrameScene, panel: &Pose3D, glyphs: &mut GlyphAtlas) {
-        push_panel_glass(
-            &mut scene.quads,
-            panel,
-            [-0.68, 0.02, 0.026],
-            [0.104, 0.52],
-            0.052,
-            qk_rgba(239, 247, 255, 0.65),
-            qk_rgba(255, 255, 255, 0.35),
-        );
         let nav: Vec<_> = ["HOME", "DOCS", "PICS", "VIDS", "DOWN", "TRSH"]
             .iter()
             .filter_map(|tag| self.bookmarks.iter().find(|b| b.icon_tag == *tag).cloned())
             .collect();
+        let height = nav.len().saturating_sub(1) as f32 * 0.080 + 0.104;
+        push_panel_glass(
+            &mut scene.quads,
+            panel,
+            [-0.68, 0.02, 0.026],
+            [0.104, height],
+            0.052,
+            qk_rgba(242, 246, 252, 0.88),
+            col_rim_luminous(),
+        );
         for (i, bookmark) in nav.iter().enumerate() {
-            let y = 0.22 - i as f32 * 0.080;
+            let y = 0.02 + ((nav.len() - 1) as f32 * 0.5 - i as f32) * 0.080;
             let index = self.emit_orb(
                 scene,
                 panel,
@@ -1747,66 +1785,68 @@ impl SpatialFilesApp {
                 self.current_location == bookmark.target,
             );
             if self.is_hit_hovered(index) {
+                let caption = Rect::new(-0.68, layout::HEADER_Y, 0.176, 0.052);
                 push_panel_glass(
                     &mut scene.quads,
                     panel,
-                    [-0.50, y, 0.075],
-                    [0.23, 0.055],
-                    0.0275,
+                    caption.at(0.075),
+                    caption.size,
+                    0.026,
                     col_card_hover(),
                     col_rim_luminous(),
                 );
-                push_panel_text_centered(
+                push_text_in_rect(
                     &mut scene.quads,
                     panel,
-                    [-0.50, y - 0.009, 0.079],
+                    caption,
+                    0.079,
                     &bookmark.label,
                     0.026,
-                    0.21,
                     col_ink_navy(),
                     FontWeight::Bold,
+                    true,
                     glyphs,
                 );
             }
         }
+        let header = Header::new(!self.undo_stack.is_empty());
         self.emit_orb(
             scene,
             panel,
-            [-0.55, 0.345, 0.024],
-            0.068,
+            header.back.at(0.024),
+            layout::CONTROL,
             UiIcon::BackLeft,
             HitAction::NavigateBack,
             false,
         );
-        let editing = self.prompt_mode.is_some();
-        let width = self.path_pill_width;
         push_panel_glass(
             &mut scene.quads,
             panel,
-            [0.005, 0.345, 0.024],
-            [width, 0.068],
-            0.034,
+            header.path.at(0.024),
+            header.path.size,
+            0.036,
             col_card_surface(),
-            qk_rgba(255, 255, 255, 0.50),
+            col_rim_luminous(),
         );
-        if editing {
-            push_panel_text(
+        if self.prompt_mode.is_some() {
+            push_text_in_rect(
                 &mut scene.quads,
                 panel,
-                [-0.30, 0.333, 0.030],
+                header.edit_text,
+                0.032,
                 &format!("{}│", self.prompt_buffer),
                 0.036,
-                0.43,
                 col_ink_navy(),
                 FontWeight::Bold,
+                false,
                 glyphs,
             );
-            for (x, icon, action) in [
-                (0.19, UiIcon::BackLeft, HitAction::PromptBackspace),
-                (0.275, UiIcon::CheckMark, HitAction::PromptCommit),
-                (0.36, UiIcon::CloseCross, HitAction::PromptCancel),
-            ] {
-                self.emit_orb(scene, panel, [x, 0.345, 0.036], 0.068, icon, action, false);
+            for (rect, (icon, action)) in header.edit_buttons.into_iter().zip([
+                (UiIcon::BackLeft, HitAction::PromptBackspace),
+                (UiIcon::CheckMark, HitAction::PromptCommit),
+                (UiIcon::CloseCross, HitAction::PromptCancel),
+            ]) {
+                self.emit_inline_control(scene, panel, rect, icon, action);
             }
         } else {
             let title = if self.current_location == TRASH_URI {
@@ -1820,77 +1860,88 @@ impl SpatialFilesApp {
             push_textured_quad(
                 &mut scene.quads,
                 panel,
-                [-0.30, 0.345, 0.032],
-                [0.043, 0.043],
+                [header.path.left() + 0.040, layout::HEADER_Y, 0.032],
+                [0.036; 2],
                 0.008,
                 2,
                 0.0,
             );
-            push_panel_text(
+            push_text_in_rect(
                 &mut scene.quads,
                 panel,
-                [-0.263, 0.333, 0.032],
+                header.title,
+                0.032,
                 &title,
                 0.038,
-                0.49,
                 col_ink_navy(),
                 FontWeight::Bold,
+                false,
                 glyphs,
             );
-            self.emit_orb(
+            self.emit_inline_control(
                 scene,
                 panel,
-                [0.31, 0.345, 0.034],
-                0.068,
+                header.search,
                 UiIcon::Search,
                 HitAction::StartPrompt(PromptMode::Search),
-                false,
             );
-            let (icon, next) = match self.view_mode {
-                ViewMode::Workbench => (UiIcon::Cube3DView, ViewMode::Treemap3D),
-                ViewMode::Treemap3D => (UiIcon::GridView, ViewMode::Workbench),
-            };
+        }
+        let (icon, next) = match self.view_mode {
+            ViewMode::Workbench => (UiIcon::Cube3DView, ViewMode::Treemap3D),
+            ViewMode::Treemap3D => (UiIcon::GridView, ViewMode::Workbench),
+        };
+        self.emit_orb(
+            scene,
+            panel,
+            header.view.at(0.024),
+            layout::CONTROL,
+            icon,
+            HitAction::ToggleView(next),
+            false,
+        );
+        if let Some(undo) = header.undo {
             self.emit_orb(
                 scene,
                 panel,
-                [0.46, 0.345, 0.024],
-                0.068,
-                icon,
-                HitAction::ToggleView(next),
+                undo.at(0.024),
+                layout::CONTROL,
+                UiIcon::UndoCurved,
+                HitAction::UndoLast,
                 false,
             );
-            if !self.undo_stack.is_empty() {
-                self.emit_orb(
-                    scene,
-                    panel,
-                    [0.55, 0.345, 0.024],
-                    0.068,
-                    UiIcon::UndoCurved,
-                    HitAction::UndoLast,
-                    false,
-                );
-            }
         }
         let pages = self.page_count();
+        if pages == 1 {
+            push_text_in_rect(
+                &mut scene.quads,
+                panel,
+                Rect::new(0.0, -0.355, 0.28, 0.046),
+                0.026,
+                &format!("{} 项", self.filtered_indices.len()),
+                0.026,
+                col_muted_slate(),
+                FontWeight::Regular,
+                true,
+                glyphs,
+            );
+            return;
+        }
         push_panel_glass(
             &mut scene.quads,
             panel,
-            [0.02, -0.355, 0.022],
+            [0.0, -0.355, 0.022],
             [0.28, 0.068],
             0.034,
-            qk_rgba(245, 250, 255, 0.45),
-            qk_rgba(255, 255, 255, 0.30),
+            col_orb_idle(),
+            col_rim_luminous(),
         );
-        self.register_hit(
-            local_world(panel, [-0.05, -0.355, 0.025]),
-            [0.07, 0.034, 0.015],
-            HitAction::PageDelta(-1),
-        );
-        self.register_hit(
-            local_world(panel, [0.09, -0.355, 0.025]),
-            [0.07, 0.034, 0.015],
-            HitAction::PageDelta(1),
-        );
+        for (x, delta) in [(-0.07, -1), (0.07, 1)] {
+            self.register_hit(
+                local_world(panel, [x, -0.355, 0.025]),
+                [0.07, 0.034, 0.015],
+                HitAction::PageDelta(delta),
+            );
+        }
         let visible = pages.min(9);
         let first = self
             .page
@@ -1898,13 +1949,13 @@ impl SpatialFilesApp {
             .min(pages.saturating_sub(visible));
         for i in 0..visible {
             let current = first + i == self.page;
-            let x = 0.02 + (i as f32 - (visible - 1) as f32 * 0.5) * 0.024;
+            let x = (i as f32 - (visible - 1) as f32 * 0.5) * 0.028;
             push_panel_glass(
                 &mut scene.quads,
                 panel,
                 [x, -0.355, 0.030],
-                [if current { 0.036 } else { 0.012 }, 0.012],
-                0.006,
+                [if current { 0.028 } else { 0.010 }, 0.010],
+                0.005,
                 if current {
                     col_kylin_blue()
                 } else {
@@ -1955,7 +2006,13 @@ impl SpatialFilesApp {
                 [0.180, 0.1325, 0.022],
                 HitAction::SelectEntry(idx),
             );
-            let hover = self.is_hit_hovered(hit);
+            let preview_at = [x + 0.126, y + 0.081, lift + 0.009];
+            let preview_hit = self.register_hit(
+                local_world(panel, preview_at),
+                [0.034, 0.034, 0.022],
+                HitAction::QuickLookEntry(idx),
+            );
+            let hover = self.is_hit_hovered(hit) || self.is_hit_hovered(preview_hit);
             let selected = self.selected_entry_indices.contains(&idx);
             self.slot_z_tgt[slot] = if hover {
                 0.028
@@ -2016,7 +2073,7 @@ impl SpatialFilesApp {
                             position: local_world(
                                 panel,
                                 [
-                                    x + (i as f32 - 1.0) * 0.052,
+                                    x + (i as f32 - (children.len() - 1) as f32 * 0.5) * 0.052,
                                     y + 0.070,
                                     lift + 0.018 + i as f32 * 0.008,
                                 ],
@@ -2044,7 +2101,7 @@ impl SpatialFilesApp {
                             &mut scene.quads,
                             &fan,
                             [0.0, 0.0, 0.003],
-                            [0.092, 0.072],
+                            [0.066, 0.066],
                             0.010,
                             2,
                             texture as f32,
@@ -2057,57 +2114,51 @@ impl SpatialFilesApp {
                     .get(&entry.path)
                     .copied()
                     .unwrap_or_else(|| icon_slot_for_kind(entry.kind));
+                let aspect = self
+                    .previewer
+                    .thumb_cache
+                    .get(&entry.path)
+                    .map(|p| p.mips[0].1 as f32 / p.mips[0].2 as f32)
+                    .unwrap_or(1.0);
+                let body = Rect::new(x, y + 0.030, 0.328, 0.176).fit(aspect);
                 push_textured_quad(
                     &mut scene.quads,
                     panel,
-                    [x, y + 0.034, lift + 0.006],
-                    [0.352, 0.196],
-                    0.026,
+                    body.at(lift + 0.006),
+                    body.size,
+                    0.012,
                     2,
                     texture as f32,
                 );
-                push_panel_glass(
-                    &mut scene.quads,
-                    panel,
-                    [x, y - 0.099, lift + 0.008],
-                    [0.354, 0.063],
-                    0.020,
-                    qk_rgba(255, 255, 255, 0.94),
-                    [0.0; 4],
-                );
             }
-            push_panel_text_centered(
+            push_text_in_rect(
                 &mut scene.quads,
                 panel,
-                [x, y - 0.111, lift + 0.012],
+                Rect::new(x, y - 0.099, 0.316, 0.052),
+                lift + 0.012,
                 &short_display_stem(&entry),
                 CARD_TITLE_M,
-                0.316,
                 col_ink_navy(),
                 FontWeight::Bold,
+                true,
                 glyphs,
             );
-            push_ui_icon(
-                &mut scene.quads,
-                panel,
-                [x - 0.144, y + 0.095, lift + 0.013],
-                0.040,
-                UiIcon::badge_for_kind(entry.kind),
-                col_ink_navy(),
-            );
-            self.emit_orb(
-                scene,
-                panel,
-                [x + 0.137, y + 0.091, lift + 0.025],
-                0.068,
-                if entry.kind == FileKind::Directory {
-                    UiIcon::OpenLaunch
-                } else {
-                    UiIcon::Cube3DView
-                },
-                HitAction::QuickLookEntry(idx),
-                false,
-            );
+            if hover || selected {
+                self.draw_orb(
+                    scene,
+                    panel,
+                    preview_at,
+                    0.068,
+                    if entry.kind == FileKind::Directory {
+                        UiIcon::OpenLaunch
+                    } else {
+                        UiIcon::Cube3DView
+                    },
+                    false,
+                    preview_hit,
+                    0.0,
+                );
+            }
         }
     }
 
@@ -2206,7 +2257,7 @@ impl SpatialFilesApp {
     fn emit_pocket(&mut self, scene: &mut FrameScene, panel: &Pose3D, glyphs: &mut GlyphAtlas) {
         let active = !self.drop_pocket.is_empty()
             || self.drag_session.as_ref().is_some_and(|d| d.active_drag);
-        let scale = if active { 1.10 } else { 1.0 };
+        let scale = 1.0;
         self.register_hit(
             local_world(panel, [-0.68, -0.31, 0.030]),
             [0.075 * scale, 0.060 * scale, 0.024],
@@ -2216,7 +2267,7 @@ impl SpatialFilesApp {
             &mut scene.quads,
             panel,
             [-0.68, -0.31, 0.030],
-            [0.15 * scale, 0.12 * scale],
+            layout::POCKET.size,
             0.028,
             if active {
                 col_card_selected()
@@ -2229,6 +2280,16 @@ impl SpatialFilesApp {
                 col_rim_luminous()
             },
         );
+        if self.drop_pocket.is_empty() {
+            push_ui_icon(
+                &mut scene.quads,
+                panel,
+                [-0.68, -0.291, 0.042],
+                0.048,
+                UiIcon::PasteClip,
+                col_muted_slate(),
+            );
+        }
         for i in 0..self.drop_pocket.len().min(3) {
             push_panel_glass(
                 &mut scene.quads,
@@ -2259,8 +2320,8 @@ impl SpatialFilesApp {
             push_panel_glass(
                 &mut scene.quads,
                 panel,
-                [-0.72, -0.268, 0.060],
-                [0.055, 0.042],
+                [-0.645, -0.276, 0.046],
+                [0.040, 0.036],
                 0.021,
                 col_kylin_blue(),
                 col_pure_white(),
@@ -2268,7 +2329,7 @@ impl SpatialFilesApp {
             push_panel_text_centered(
                 &mut scene.quads,
                 panel,
-                [-0.72, -0.276, 0.065],
+                [-0.645, -0.284, 0.050],
                 &self.drop_pocket.len().to_string(),
                 0.025,
                 0.05,
@@ -2279,7 +2340,7 @@ impl SpatialFilesApp {
             self.emit_orb(
                 scene,
                 panel,
-                [-0.597, -0.273, 0.060],
+                layout::POCKET_ACTIONS[0].at(0.060),
                 0.068,
                 UiIcon::CloseCross,
                 HitAction::ClearPocket,
@@ -2288,7 +2349,7 @@ impl SpatialFilesApp {
             self.emit_orb(
                 scene,
                 panel,
-                [-0.597, -0.351, 0.060],
+                layout::POCKET_ACTIONS[1].at(0.060),
                 0.068,
                 UiIcon::PasteClip,
                 HitAction::DeployPocket,
@@ -2317,7 +2378,7 @@ impl SpatialFilesApp {
             [0.0, 0.0, -0.015],
             [0.32; 2],
             0.16,
-            qk_rgba(236, 245, 255, 0.74),
+            qk_rgba(242, 246, 252, 1.0),
             col_rim_luminous(),
         );
         let icons = [
@@ -2351,28 +2412,29 @@ impl SpatialFilesApp {
         let label = active
             .filter(|sector| self.radial_sector_enabled(*sector))
             .map(|sector| match sector {
-                0 => "打开 / 播放",
-                1 => "Quick Look",
-                2 if on_entry => "放入暂存囊",
-                2 => "投放到此",
+                0 => "打开",
+                1 => "检视",
+                2 if on_entry => "暂存",
+                2 => "投放",
                 3 if self.current_location == TRASH_URI => "还原",
-                3 => "移入回收站",
-                4 if hidden && self.show_hidden => "隐藏项目",
-                4 if hidden => "显示隐藏项",
-                4 => "排序 · 长按显隐",
+                3 => "回收",
+                4 if hidden && self.show_hidden => "隐藏",
+                4 if hidden => "显隐",
+                4 => "排序",
                 5 if on_entry => "重命名",
-                _ => "新建文件夹",
+                _ => "新建",
             })
             .unwrap_or("取消");
-        push_panel_text_centered(
+        push_text_in_rect(
             &mut scene.quads,
             &pose,
-            [0.0, -0.009, 0.068],
+            Rect::new(0.0, 0.0, 0.126, 0.050),
+            0.068,
             label,
-            0.029,
-            0.27,
+            0.028,
             col_ink_navy(),
             FontWeight::Bold,
+            true,
             glyphs,
         );
     }
@@ -2408,25 +2470,30 @@ impl SpatialFilesApp {
             &mut scene.quads,
             &panel,
             [0.0; 3],
-            [0.88, 0.60],
+            layout::LOOK_PANEL.size,
             0.040,
-            qk_rgba(240, 247, 255, 0.94),
+            qk_rgba(243, 246, 250, 1.0),
             col_rim_luminous(),
         );
         self.register_hit(
-            local_world(&panel, [0.0, 0.020, 0.015]),
-            [0.415, 0.20, 0.022],
+            local_world(&panel, layout::LOOK_BODY.at(0.015)),
+            [
+                layout::LOOK_BODY.size[0] * 0.5,
+                layout::LOOK_BODY.size[1] * 0.5,
+                0.022,
+            ],
             HitAction::OrbitModel,
         );
-        push_panel_text_centered(
+        push_text_in_rect(
             &mut scene.quads,
             &panel,
-            [0.0, 0.250, 0.012],
+            layout::LOOK_TITLE,
+            0.012,
             &short_display_stem(&entry),
             0.036,
-            0.77,
             col_ink_navy(),
             FontWeight::Bold,
+            false,
             glyphs,
         );
         let inspect = self
@@ -2443,7 +2510,7 @@ impl SpatialFilesApp {
                 };
                 push_hologram_mesh(
                     &mut scene.solid_vertices,
-                    local_world(&panel, [0.0, 0.030, 0.22]),
+                    local_world(&panel, layout::LOOK_BODY.at(0.08)),
                     quat_mul(
                         panel.orientation,
                         quat_from_yaw_pitch(
@@ -2451,54 +2518,66 @@ impl SpatialFilesApp {
                             0.22 + self.holo_yaw_pitch[1],
                         ),
                     ),
-                    0.34,
+                    layout::model_scale(mesh.bounding_radius),
                     &mesh.vertices,
                     qk_rgba(68, 136, 252, 1.0),
                 );
             } else if matches!(entry.kind, FileKind::Image | FileKind::Video)
                 && inspect.image.is_some()
             {
+                let image = inspect.image.as_ref().unwrap();
+                let aspect = image.mips[0].1 as f32 / image.mips[0].2 as f32;
+                let body = layout::LOOK_BODY.fit(aspect);
                 push_textured_quad(
                     &mut scene.quads,
                     &panel,
-                    [0.0, 0.018, 0.018],
-                    [0.82, 0.405],
-                    0.026,
+                    body.at(0.018),
+                    body.size,
+                    0.012,
                     3,
                     0.0,
                 );
             } else {
                 for (row, text) in inspect.text_lines.iter().take(10).enumerate() {
-                    push_panel_text(
+                    let line = Rect::new(
+                        0.0,
+                        layout::LOOK_TEXT.center[1] + layout::LOOK_TEXT.size[1] * 0.5
+                            - (row as f32 + 0.5) * 0.028,
+                        0.78,
+                        0.028,
+                    );
+                    push_text_in_rect(
                         &mut scene.quads,
                         &panel,
-                        [-0.386, 0.180 - row as f32 * 0.033, 0.022],
+                        line,
+                        0.022,
                         text,
                         0.025,
-                        0.77,
                         col_ink_navy(),
                         FontWeight::Regular,
+                        false,
                         glyphs,
                     );
                 }
                 push_panel_glass(
                     &mut scene.quads,
                     &panel,
-                    [0.0, -0.174, 0.026],
-                    [0.79, 0.045],
-                    0.0225,
+                    layout::LOOK_STATS.at(0.026),
+                    layout::LOOK_STATS.size,
+                    0.018,
                     col_card_selected(),
                     [0.0; 4],
                 );
-                push_panel_text_centered(
+                push_text_in_rect(
                     &mut scene.quads,
                     &panel,
-                    [0.0, -0.182, 0.032],
+                    Rect::new(0.0, -0.153, 0.74, 0.036),
+                    0.032,
                     &inspect.summary_note,
                     0.025,
-                    0.75,
                     col_muted_slate(),
                     FontWeight::Bold,
+                    true,
                     glyphs,
                 );
             }
@@ -2518,7 +2597,7 @@ impl SpatialFilesApp {
         self.emit_orb(
             scene,
             &panel,
-            [0.438, 0.296, 0.020],
+            layout::LOOK_CLOSE.at(0.020),
             0.076,
             UiIcon::CloseCross,
             HitAction::QuickLookClose,
@@ -2782,6 +2861,67 @@ fn push_ui_icon(
         border_color: [0.0; 4],
         params: [0.002, 0.0, 5.0, icon.slot()],
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_text_in_rect(
+    quads: &mut Vec<QuadInstance>,
+    panel: &Pose3D,
+    rect: Rect,
+    z: f32,
+    text: &str,
+    height: f32,
+    color: [f32; 4],
+    weight: FontWeight,
+    centered: bool,
+    glyphs: &mut GlyphAtlas,
+) {
+    let raster = (height * 2600.0).clamp(28.0, 96.0);
+    let unit = height / raster;
+    let (laid, advance) = glyphs.layout_line_weighted(text, raster, rect.size[0] / unit, weight);
+    if laid.is_empty() {
+        return;
+    }
+    let top = laid
+        .iter()
+        .map(|(_, _, y)| *y)
+        .fold(f32::INFINITY, f32::min);
+    let bottom = laid
+        .iter()
+        .map(|(g, _, y)| y + g.size_px[1])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let text_left = if centered {
+        rect.center[0] - advance * unit * 0.5
+    } else {
+        rect.left()
+    };
+    let ink_middle = (top + bottom) * 0.5;
+    for (g, x, y) in laid {
+        let at = [
+            text_left + (x + g.size_px[0] * 0.5) * unit,
+            rect.center[1] + (ink_middle - y - g.size_px[1] * 0.5) * unit,
+            z,
+        ];
+        let mut quad = QuadInstance {
+            center: local_world(panel, at),
+            right_vec: quat_rotate_vec3(panel.orientation, [g.size_px[0] * unit * 0.5, 0.0, 0.0]),
+            up_vec: quat_rotate_vec3(panel.orientation, [0.0, g.size_px[1] * unit * 0.5, 0.0]),
+            uv_rect: [g.uv_min[0], g.uv_min[1], g.uv_max[0], g.uv_max[1]],
+            fill_color: color,
+            border_color: [0.0; 4],
+            params: [0.0, 0.0, 1.0, 0.0],
+        };
+        // Some fallback fonts have tall ink. Fit vertically without changing line spacing.
+        let fit = (rect.size[1] / ((bottom - top) * unit)).min(1.0);
+        if fit < 1.0 {
+            quad.center = local_world(
+                panel,
+                [at[0], rect.center[1] + (at[1] - rect.center[1]) * fit, z],
+            );
+            quad.up_vec = vec3_scale(quad.up_vec, fit);
+        }
+        quads.push(quad);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3261,8 +3401,8 @@ mod xrui_tests {
                 .quads
                 .iter()
                 .filter(|q| {
-                    (vec3_len(q.right_vec) * 2.0 - 0.092).abs() < 0.0001
-                        && (vec3_len(q.up_vec) * 2.0 - 0.072).abs() < 0.0001
+                    (vec3_len(q.right_vec) * 2.0 - 0.066).abs() < 0.0001
+                        && (vec3_len(q.up_vec) * 2.0 - 0.066).abs() < 0.0001
                         && q.params[2] == 2.0
                 })
                 .count();

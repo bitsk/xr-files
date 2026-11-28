@@ -4,6 +4,7 @@ pub mod control;
 mod desktop_feedback;
 pub mod fs_ops;
 pub mod icons;
+mod layout;
 pub mod preview;
 pub mod renderer;
 pub mod simd;

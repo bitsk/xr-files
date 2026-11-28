@@ -31,6 +31,7 @@ pub struct MeshVertex {
 pub struct PreviewMesh {
     pub vertices: Vec<MeshVertex>,
     pub triangle_count: usize,
+    pub bounding_radius: f32,
     pub format_label: String,
 }
 
@@ -714,10 +715,15 @@ pub fn load_3d_mesh_preview(path: &Path) -> Result<PreviewMesh> {
     };
     ensure!(!vertices.is_empty(), "3D 模型不包含有效三角面");
     normalize_mesh_unit_box(&mut vertices);
+    let bounding_radius = vertices
+        .iter()
+        .map(|v| v.position.iter().map(|x| x * x).sum::<f32>().sqrt())
+        .fold(0.0_f32, f32::max);
     let tris = vertices.len() / 3;
     Ok(PreviewMesh {
         vertices,
         triangle_count: tris,
+        bounding_radius,
         format_label: label.into(),
     })
 }

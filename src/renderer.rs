@@ -45,7 +45,14 @@ pub struct WgpuSpatialRenderer {
     thumb_array_texture: wgpu::Texture,
     inspect_texture: wgpu::Texture,
     depth_textures: [Option<(wgpu::TextureView, u32, u32)>; 2],
-    wayland_offscreen: Option<(wgpu::Texture, wgpu::TextureView, wgpu::Buffer, u32, u32, u32)>,
+    wayland_offscreen: Option<(
+        wgpu::Texture,
+        wgpu::TextureView,
+        wgpu::Buffer,
+        u32,
+        u32,
+        u32,
+    )>,
     solid_vb: wgpu::Buffer,
     solid_vb_cap: usize,
     quad_ib: wgpu::Buffer,
@@ -491,12 +498,12 @@ impl WgpuSpatialRenderer {
         }
         for (slot, img) in new_thumbs.drain(..) {
             if slot >= BUILTIN_ICON_COUNT && slot < THUMB_LAYERS {
-                let fitted = fit_cover_square_canvas(&img, THUMB_SIZE);
+                let fitted = resample_square_texture(&img, THUMB_SIZE);
                 upload_mip_chain_2d(&self.queue, &self.thumb_array_texture, slot, &fitted);
             }
         }
         if let Some(img) = new_inspect.take() {
-            let fitted = fit_cover_square_canvas(&img, INSPECT_TEX_SIZE);
+            let fitted = resample_square_texture(&img, INSPECT_TEX_SIZE);
             upload_mip_chain_2d(&self.queue, &self.inspect_texture, 0, &fitted);
         }
     }
@@ -945,17 +952,15 @@ fn upload_mip_chain_2d(
 
 /// Center-crops (`object-fit: cover`) an image onto an `edge × edge` premultiplied RGBA8 square
 /// so photo thumbnails fill rounded spatial cards edge-to-edge without black bars.
-fn fit_cover_square_canvas(src: &MipmappedRgba, edge: u32) -> Vec<(Vec<u8>, u32, u32)> {
+fn resample_square_texture(src: &MipmappedRgba, edge: u32) -> Vec<(Vec<u8>, u32, u32)> {
     let (ref base, sw, sh) = src.mips[0];
     let mut canvas = vec![0u8; (edge * edge * 4) as usize];
-    let crop_side = sw.min(sh).max(1);
-    let sx_off = (sw - crop_side) / 2;
-    let sy_off = (sh - crop_side) / 2;
-
+    // Texture arrays have square layers. Preserve all source pixels here; the
+    // scene quad restores the source aspect ratio instead of cropping its centre.
     for y in 0..edge {
-        let sy = sy_off + ((y as u64 * crop_side as u64) / edge as u64).min((crop_side - 1) as u64) as u32;
+        let sy = ((y as u64 * sh as u64) / edge as u64).min((sh - 1) as u64) as u32;
         for x in 0..edge {
-            let sx = sx_off + ((x as u64 * crop_side as u64) / edge as u64).min((crop_side - 1) as u64) as u32;
+            let sx = ((x as u64 * sw as u64) / edge as u64).min((sw - 1) as u64) as u32;
             let s_off = ((sy * sw + sx) * 4) as usize;
             let d_off = ((y * edge + x) * 4) as usize;
             canvas[d_off..d_off + 4].copy_from_slice(&base[s_off..s_off + 4]);
@@ -1066,5 +1071,33 @@ pub fn convert_hw_rgba_srgb_to_wayland_argb8888(
             d[2] = (((s[0] as u16 * k + 128) >> 8) as u8).min(a);
             d[3] = a;
         }
+    }
+}
+
+#[cfg(test)]
+mod aspect_tests {
+    use super::*;
+    #[test]
+    fn wide_texture_upload_keeps_both_edges_instead_of_centre_cropping() {
+        let mut pixels = vec![0u8; 8 * 2 * 4];
+        for y in 0..2 {
+            for x in 0..8 {
+                let i = (y * 8 + x) * 4;
+                pixels[i..i + 4].copy_from_slice(if x < 2 {
+                    &[255, 0, 0, 255]
+                } else if x > 5 {
+                    &[0, 0, 255, 255]
+                } else {
+                    &[0, 255, 0, 255]
+                });
+            }
+        }
+        let src = MipmappedRgba {
+            mips: vec![(pixels, 8, 2)],
+            original_dimensions: [8, 2],
+        };
+        let fitted = resample_square_texture(&src, 8);
+        assert_eq!(&fitted[0].0[..4], &[255, 0, 0, 255]);
+        assert_eq!(&fitted[0].0[7 * 4..8 * 4], &[0, 0, 255, 255]);
     }
 }

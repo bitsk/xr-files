@@ -326,3 +326,119 @@ fn windowless_ornaments_leave_outer_corners_transparent_in_wayland_argb8888() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn constrained_layout_renders_shelf_edit_pocket_wheel_and_rotated_model() {
+    let _gpu = GPU_TEST.lock().unwrap();
+    let tmp = env::temp_dir().join(format!("xr-files-layout-{}", std::process::id()));
+    fs::create_dir_all(tmp.join("文档资料")).unwrap();
+    fs::create_dir_all(tmp.join("项目资产")).unwrap();
+    fs::write(
+        tmp.join("场景脚本.rs"),
+        "fn main() { println!(\"XR shelf\"); }\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("操作说明及一个很长很长的中文文件名称.txt"),
+        "A / X 拨盘，Space 检视\n拖拽文件到暂存囊\n",
+    )
+    .unwrap();
+    let model = tmp.join("水晶模型.obj");
+    fs::write(&model, "v 0 1 0\nv 1 0 0\nv 0 0 1\nv -1 0 0\nv 0 0 -1\nv 0 -1 0\nf 1 2 3\nf 1 3 4\nf 1 4 5\nf 1 5 2\nf 6 3 2\nf 6 4 3\nf 6 5 4\nf 6 2 5\n").unwrap();
+    let photo = image::RgbaImage::from_fn(600, 200, |x, y| {
+        if x < 50 {
+            image::Rgba([240, 50, 30, 255])
+        } else if x >= 550 {
+            image::Rgba([30, 80, 240, 255])
+        } else {
+            image::Rgba([(x / 3) as u8, 140 + (y / 3) as u8, 90, 255])
+        }
+    });
+    photo.save(tmp.join("全景图.png")).unwrap();
+    let mut app = SpatialFilesApp::new(Some(tmp.clone()));
+    app.set_embedded_panel(true);
+    let mut glyphs = GlyphAtlas::new();
+    let mut renderer = WgpuSpatialRenderer::new_headless().expect("headless GPU");
+    let eye = SpatialFilesApp::embedded_eye(1600, 900);
+    let no_hands = [HandControllerInput::default(); 2];
+    // Seed asynchronous previews, then use the worker's actual textures.
+    app.step_and_build_scene(&[eye; 2], &no_hands, &mut glyphs);
+    std::thread::sleep(Duration::from_millis(120));
+    let mut capture = |name: &str, app: &mut SpatialFilesApp, hands: &[HandControllerInput; 2]| {
+        let scene = app.step_and_build_scene(&[eye; 2], hands, &mut glyphs);
+        renderer.sync_textures(
+            &mut glyphs,
+            &mut app.pending_gpu_thumbs,
+            &mut app.pending_gpu_inspect_image,
+        );
+        let mut argb = vec![0; 1600 * 900 * 4];
+        renderer
+            .render_offscreen_wayland_argb8888(1600, 900, eye, &scene, &mut argb)
+            .unwrap();
+        assert!(argb
+            .chunks_exact(4)
+            .all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
+        assert_eq!(argb[3], 0, "canvas corner remains transparent in {name}");
+        if let Some(dir) = env::var_os("XR_FILES_TEST_CAPTURE_DIR") {
+            fs::create_dir_all(&dir).unwrap();
+            let rgba: Vec<_> = argb
+                .chunks_exact(4)
+                .flat_map(|p| [p[2], p[1], p[0], p[3]])
+                .collect();
+            image::save_buffer(
+                std::path::Path::new(&dir).join(format!("layout-{name}.png")),
+                &rgba,
+                1600,
+                900,
+                image::ColorType::Rgba8,
+            )
+            .unwrap();
+        }
+        scene
+    };
+    capture("shelf", &mut app, &no_hands);
+    app.create_folder_named("可撤销新目录").unwrap();
+    app.prompt_mode = Some(xr_files::app::PromptMode::Search);
+    app.prompt_buffer = "一个很长的中文检索条件与更多文字测试边界".into();
+    capture("edit-undo", &mut app, &no_hands);
+    app.cancel_modals();
+    let idx = app
+        .all_entries
+        .iter()
+        .position(|e| e.path == model)
+        .unwrap();
+    app.select_single(idx);
+    app.stash_selected();
+    capture("pocket", &mut app, &no_hands);
+    app.toggle_quick_look();
+    std::thread::sleep(Duration::from_millis(120));
+    for (i, rotation) in [[0.0, 0.0], [0.78, 0.61], [2.1, 1.3], [4.7, 3.8]]
+        .into_iter()
+        .enumerate()
+    {
+        app.holo_yaw_pitch = rotation;
+        let scene = capture(&format!("model-{i}"), &mut app, &no_hands);
+        assert!(!scene.solid_vertices.is_empty());
+        // Project every model vertex onto the panel plane; title/footer are never occluded.
+        for v in scene.solid_vertices {
+            let x = v.pos[0] * 1.13 / -v.pos[2];
+            let y = (v.pos[1] - 1.6) * 1.13 / -v.pos[2];
+            assert!(
+                x.abs() < 0.4 && (y - 0.01).abs() < 0.18,
+                "model escaped reserved body: {x}, {y}"
+            );
+        }
+    }
+    app.cancel_modals();
+    let target = [-0.396, 1.75, -1.24];
+    let input = HandControllerInput {
+        active: true,
+        aim_origin: [0.0, 1.6, 0.0],
+        aim_dir: vec3_normalize([target[0], target[1] - 1.6, target[2]]),
+        secondary_pressed: true,
+        ..Default::default()
+    };
+    capture("wheel", &mut app, &[input, HandControllerInput::default()]);
+    assert!(app.status_snapshot().radial_menu_open);
+    fs::remove_dir_all(tmp).unwrap();
+}

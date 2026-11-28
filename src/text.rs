@@ -91,32 +91,44 @@ impl GlyphAtlas {
         let mut pen_x = 0.0f32;
         let baseline_y = px * 0.80;
         let mut out = Vec::with_capacity(text.len());
-
+        let mut starts = Vec::with_capacity(text.len());
+        let limit = max_width_px.max(0.0);
         for ch in text.chars() {
             if ch == '\n' || ch == '\r' {
                 break;
             }
+            let mut entry = self.get_or_rasterize(ch, px, weight);
             if ch == '\t' {
-                pen_x += px * 1.6;
-                continue;
+                entry.advance_px = px * 1.6;
             }
-            let entry = self.get_or_rasterize(ch, px, weight);
-            if pen_x + entry.advance_px > max_width_px && max_width_px > 0.0 {
+            let ink_right = entry.bearing_px[0].max(0.0) + entry.size_px[0];
+            if pen_x + entry.advance_px.max(ink_right) > limit {
                 let dots = self.get_or_rasterize('…', px, weight);
-                if pen_x + dots.size_px[0] <= max_width_px + px * 0.5 && dots.size_px[0] > 0.0 {
+                let needed = dots
+                    .advance_px
+                    .max(dots.bearing_px[0].max(0.0) + dots.size_px[0]);
+                while pen_x + needed > limit {
+                    let Some((start, count)) = starts.pop() else {
+                        break;
+                    };
+                    pen_x = start;
+                    out.truncate(count);
+                }
+                if pen_x + needed <= limit && dots.size_px[0] > 0.0 {
                     out.push((
                         dots,
-                        pen_x + dots.bearing_px[0],
+                        pen_x + dots.bearing_px[0].max(0.0),
                         baseline_y - dots.bearing_px[1],
                     ));
-                    pen_x += dots.advance_px;
+                    pen_x += needed;
                 }
                 break;
             }
+            starts.push((pen_x, out.len()));
             if entry.size_px[0] > 0.0 && entry.size_px[1] > 0.0 {
                 out.push((
                     entry,
-                    pen_x + entry.bearing_px[0],
+                    pen_x + entry.bearing_px[0].max(0.0),
                     baseline_y - entry.bearing_px[1],
                 ));
             }
@@ -309,4 +321,27 @@ fn load_system_fonts() -> (Option<FontArc>, Option<FontArc>) {
         .find_map(|p| try_load_font(p))
         .or_else(|| reg.clone());
     (reg, bold)
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+    #[test]
+    fn ellipsis_and_glyph_ink_stay_inside_long_cjk_latin_and_tab_labels() {
+        let mut atlas = GlyphAtlas::new();
+        for label in [
+            "一个很长的中文文件夹名称以及更长的后缀.obj",
+            "Italic-jf-very-long-file-name.rs",
+            "spaces    and\ttabs end",
+        ] {
+            for width in [10.0, 80.0, 180.0, 400.0] {
+                let (glyphs, advance) =
+                    atlas.layout_line_weighted(label, 96.0, width, FontWeight::Bold);
+                assert!(advance <= width + 0.001);
+                for (glyph, x, _) in glyphs {
+                    assert!(x >= 0.0 && x + glyph.size_px[0] <= width + 0.001);
+                }
+            }
+        }
+    }
 }

@@ -12,7 +12,8 @@ resolver = "2"
 
 [dependencies]
 xr-app-sdk = { version = "=1.0.0", path = "crates/xr-app-sdk" }
-xr-shell-protocols = { version = "=0.2.0", path = "../xr-shell/protocols" }
+xr-protocols = { version = "=1.0.0", path = "../xr-shell/protocols" }
+xr-component-ipc = { version = "=1.0.0", path = "../xr-shell/component-ipc" }
 anyhow = "1"
 ash = { version = "0.38", default-features = false, features = ["loaded", "debug", "std"] }
 bytemuck = { version = "1.21", features = ["derive"] }

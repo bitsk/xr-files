@@ -26,7 +26,7 @@ pub fn run_window(app: &mut SpatialFilesApp, control: Option<&ControlServer>) ->
     app.set_embedded_panel(true);
     let event_loop = EventLoop::new().context("创建 Wayland/X11 事件循环失败")?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut state = WindowRunner::new(app, control);
+    let mut state = WindowRunner::new(app, control)?;
     event_loop.run_app(&mut state)?;
     state.init_error.map_or(Ok(()), Err)
 }
@@ -58,8 +58,8 @@ struct WindowRunner<'a> {
 }
 
 impl<'a> WindowRunner<'a> {
-    fn new(app: &'a mut SpatialFilesApp, control: Option<&'a ControlServer>) -> Self {
-        Self {
+    fn new(app: &'a mut SpatialFilesApp, control: Option<&'a ControlServer>) -> Result<Self> {
+        Ok(Self {
             app,
             control,
             gpu: None,
@@ -74,8 +74,8 @@ impl<'a> WindowRunner<'a> {
             cam_yaw: 0.0,
             cam_pitch: -0.03,
             modifiers: ModifiersState::empty(),
-            feedback: crate::desktop_feedback::DesktopFeedback::connect(),
-        }
+            feedback: crate::desktop_feedback::DesktopFeedback::connect()?,
+        })
     }
 
     fn initialize_gpu(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
@@ -205,7 +205,11 @@ impl<'a> WindowRunner<'a> {
         let scene = self
             .app
             .step_and_build_scene(&eyes, &hands, &mut gpu.glyphs);
-        self.feedback.emit(self.app.take_haptics());
+        if let Err(error) = self.feedback.emit(self.app.take_haptics()) {
+            self.init_error = Some(error);
+            event_loop.exit();
+            return;
+        }
 
         gpu.renderer.sync_textures(
             &mut gpu.glyphs,

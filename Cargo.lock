@@ -2461,6 +2461,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "xr-component-ipc"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "serde_json",
+ "xr-protocols",
+]
+
+[[package]]
 name = "xr-files"
 version = "0.2.3"
 dependencies = [
@@ -2478,18 +2489,13 @@ dependencies = [
  "wgpu",
  "winit",
  "xr-app-sdk",
- "xr-shell-protocols",
+ "xr-component-ipc",
+ "xr-protocols",
 ]
 
 [[package]]
-name = "xr-shell-protocols"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "libc",
- "serde",
- "serde_json",
-]
+name = "xr-protocols"
+version = "1.0.0"
 
 [[package]]
 name = "zerocopy"

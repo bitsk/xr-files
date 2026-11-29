@@ -9,7 +9,6 @@ use crate::{
     fs_ops::ClipboardOp,
     renderer::WgpuSpatialRenderer,
     spatial::{quat_from_yaw_pitch, ray_from_window_ndc, EyeView, Pose3D},
-    text::GlyphAtlas,
 };
 use anyhow::{Context, Result};
 use std::sync::Arc;
@@ -21,6 +20,7 @@ use winit::{
     keyboard::{Key, ModifiersState, NamedKey},
     window::{Window, WindowAttributes, WindowId},
 };
+use xr_app_sdk::text::GlyphAtlas;
 
 pub fn run_window(app: &mut SpatialFilesApp, control: Option<&ControlServer>) -> Result<()> {
     app.set_embedded_panel(true);
@@ -151,7 +151,11 @@ impl<'a> WindowRunner<'a> {
 
     fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(ctl) = self.control {
-            ctl.poll_and_apply(self.app);
+            if let Err(error) = ctl.poll_and_apply(self.app) {
+                self.init_error = Some(error);
+                event_loop.exit();
+                return;
+            }
         }
         if self.app.shutdown_requested() {
             event_loop.exit();

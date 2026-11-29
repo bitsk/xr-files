@@ -7,12 +7,12 @@ use std::{
     sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use xr_app_sdk::text::GlyphAtlas;
 use xr_files::{
     app::{HandControllerInput, SpatialFilesApp, ViewMode},
     control::{self, ControlServer},
     renderer::WgpuSpatialRenderer,
     spatial::{vec3_normalize, EyeView, Pose3D},
-    text::GlyphAtlas,
 };
 
 static GPU_TEST: Mutex<()> = Mutex::new(());
@@ -145,6 +145,20 @@ fn control_socket_executes_search_mkdir_view_and_undo() {
     let mut app = SpatialFilesApp::new(Some(work.clone()));
     let server = ControlServer::bind(&sock).unwrap();
 
+    // The real socket rejects the retired bare-command wire before any app mutation.
+    {
+        use std::{io::Write, os::unix::net::UnixStream};
+        let mut stream = UnixStream::connect(&sock).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream.write_all(b"{\"op\":\"status\"}\n").unwrap();
+        let rejected: xr_app_sdk::control::Reply<Value> =
+            xr_app_sdk::control::read_reply(&stream).unwrap();
+        assert!(!rejected.ok);
+        assert!(rejected.error.unwrap().contains("xr-app-control.v1"));
+    }
+
     // Spawn client thread sending commands while main thread pumps `poll_and_apply`
     let sock_client = sock.clone();
     let client = std::thread::spawn(move || {
@@ -153,6 +167,7 @@ fn control_socket_executes_search_mkdir_view_and_undo() {
                 .unwrap(),
         )
         .unwrap();
+        assert_eq!(r1["protocol"], "xr-app-control.v1");
         assert_eq!(r1["ok"], true);
         assert_eq!(r1["state"]["undo_depth"], 1);
 
@@ -191,10 +206,10 @@ fn control_socket_executes_search_mkdir_view_and_undo() {
             started.elapsed() < Duration::from_secs(5),
             "timed out waiting for control socket client"
         );
-        server.poll_and_apply(&mut app);
+        server.poll_and_apply(&mut app).unwrap();
         std::thread::sleep(Duration::from_millis(5));
     }
-    server.poll_and_apply(&mut app);
+    server.poll_and_apply(&mut app).unwrap();
     client.join().unwrap();
     assert!(
         !work.join("三维资产").exists(),

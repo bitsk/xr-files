@@ -1,38 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Local Smart Control Interface v1 (`$XDG_RUNTIME_DIR/xr-files/control.sock`)
-//! Compatible with HyperSpace private runtime directories, CLI forwarding (`xr-files <dir>`),
-//! and voice / AI Agent automation (`xr-files ctl '{"op":"status"}'`).
-
+//! Local xr-app-control.v1 endpoint for the spatial file manager.
 use crate::app::{SpatialFilesApp, StatusSnapshot, ViewMode};
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    env, fs,
-    io::{BufRead, BufReader, Write},
+    env, fs, io,
     os::unix::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+        Arc,
+    },
     thread,
     time::Duration,
 };
-
-const MAX_REQUEST_BYTES: usize = 16 * 1024;
-
-fn parse_envelope(raw: &str) -> Result<(u32, Value, ControlCommand)> {
-    let v: Value = serde_json::from_str(raw)?;
-    let version = v.get("version").and_then(Value::as_u64).unwrap_or(1) as u32;
-    let id = v.get("id").cloned().unwrap_or(Value::Null);
-    let cmd_val = v.get("command").cloned().unwrap_or(v);
-    let cmd: ControlCommand = serde_json::from_value(cmd_val)?;
-    Ok((version, id, cmd))
-}
+use xr_app_sdk::control::{read_reply, read_request, write_message, Protocol, Reply, Request};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlCommand {
     Status,
     Open { path: String },
@@ -47,19 +37,9 @@ pub enum ControlCommand {
     Quit,
 }
 
-#[derive(Debug, Serialize)]
-struct ControlReply {
-    version: u32,
-    id: Value,
-    ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    state: Option<StatusSnapshot>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-}
+type ControlReply = Reply<StatusSnapshot>;
 
 struct PendingRequest {
-    version: u32,
     id: Value,
     command: ControlCommand,
     reply_tx: SyncSender<ControlReply>,
@@ -68,12 +48,26 @@ struct PendingRequest {
 pub struct ControlServer {
     socket_path: PathBuf,
     rx: Receiver<PendingRequest>,
+    worker_error: Receiver<anyhow::Error>,
+    stopping: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
     pub(crate) wake: crate::wake::Wake,
 }
 
 impl Drop for ControlServer {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.socket_path);
+        self.stopping.store(true, Ordering::Release);
+        if let Err(error) = UnixStream::connect(&self.socket_path) {
+            eprintln!("waking control listener during shutdown: {error}");
+        }
+        if let Some(worker) = self.worker.take() {
+            if worker.join().is_err() {
+                eprintln!("control listener panicked during shutdown");
+            }
+        }
+        if let Err(error) = fs::remove_file(&self.socket_path) {
+            eprintln!("removing control socket during shutdown: {error}");
+        }
     }
 }
 
@@ -84,7 +78,7 @@ pub fn default_socket_path() -> PathBuf {
         .filter(|p| p.is_dir())
         .map(|p| p.join("xr-files"))
         .unwrap_or_else(|| {
-            // SAFETY: `geteuid` is thread-safe and cannot fail.
+            // SAFETY: geteuid is thread-safe and cannot fail.
             let uid = unsafe { libc::geteuid() };
             env::temp_dir().join(format!("xr-files-{uid}"))
         });
@@ -99,122 +93,123 @@ impl ControlServer {
     pub fn bind(socket_path: &Path) -> Result<Self> {
         if let Some(parent) = socket_path.parent() {
             fs::create_dir_all(parent)?;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
         }
         if socket_path.exists() {
-            // Do not clobber a live server
-            if send_raw_command(socket_path, r#"{"op":"status"}"#).is_ok() {
-                bail!("已有正在运行的 xr-files 会话: {}", socket_path.display());
+            match send_command(socket_path, ControlCommand::Status) {
+                Ok(_) => bail!(
+                    "xr-files control endpoint is already running: {}",
+                    socket_path.display()
+                ),
+                Err(error)
+                    if error
+                        .root_cause()
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|cause| cause.kind() == io::ErrorKind::ConnectionRefused) =>
+                {
+                    fs::remove_file(socket_path)?
+                }
+                Err(error) => {
+                    return Err(error).context("checking existing xr-files control endpoint")
+                }
             }
-            let _ = fs::remove_file(socket_path);
         }
         let listener = UnixListener::bind(socket_path)
-            .with_context(|| format!("绑定控制 socket 失败: {}", socket_path.display()))?;
+            .with_context(|| format!("binding control socket {}", socket_path.display()))?;
         fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))?;
-
         let (tx, rx) = mpsc::channel::<PendingRequest>();
+        let (error_tx, worker_error) = mpsc::sync_channel(1);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop = stopping.clone();
         let wake = crate::wake::Wake::default();
         let worker_wake = wake.clone();
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("xr-files-ctl".into())
-            .spawn(move || accept_loop(listener, tx, worker_wake))?;
-
+            .spawn(move || {
+                if let Err(error) = accept_loop(listener, tx, worker_wake.clone(), stop) {
+                    if let Err(disconnected) = error_tx.send(error) {
+                        eprintln!(
+                            "control listener stopped after application exit: {disconnected}"
+                        );
+                    }
+                    worker_wake.notify();
+                }
+            })?;
         Ok(Self {
             socket_path: socket_path.to_path_buf(),
             rx,
+            worker_error,
+            stopping,
+            worker: Some(worker),
             wake,
         })
     }
 
-    pub fn poll_and_apply(&self, app: &mut SpatialFilesApp) -> bool {
-        let mut changed = false;
-        while let Ok(req) = self.rx.try_recv() {
-            let updates_scene = !matches!(req.command, ControlCommand::Status);
-            let reply = execute_command(app, req.version, req.id, req.command);
-            changed |= updates_scene && reply.ok;
-            let _ = req.reply_tx.send(reply);
+    pub fn poll_and_apply(&self, app: &mut SpatialFilesApp) -> Result<bool> {
+        if let Ok(error) = self.worker_error.try_recv() {
+            return Err(error).context("xr-files control listener failed");
         }
-        changed
+        let mut changed = false;
+        while let Ok(request) = self.rx.try_recv() {
+            let updates_scene = !matches!(request.command, ControlCommand::Status);
+            let reply = execute_command(app, request.id, request.command);
+            changed |= updates_scene && reply.ok;
+            request
+                .reply_tx
+                .send(reply)
+                .context("replying to control request")?;
+        }
+        Ok(changed)
     }
 }
 
-fn accept_loop(listener: UnixListener, tx: mpsc::Sender<PendingRequest>, wake: crate::wake::Wake) {
+fn accept_loop(
+    listener: UnixListener,
+    queue: mpsc::Sender<PendingRequest>,
+    wake: crate::wake::Wake,
+    stopping: Arc<AtomicBool>,
+) -> Result<()> {
     for incoming in listener.incoming() {
-        let Ok(mut stream) = incoming else { continue };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-
-        let mut line = String::new();
-        {
-            let reader = BufReader::new(&stream);
-            let mut limited = std::io::Read::take(reader, (MAX_REQUEST_BYTES + 1) as u64);
-            if limited.read_line(&mut line).is_err() || line.len() > MAX_REQUEST_BYTES {
-                let _ = write_json_line(
+        let mut stream = incoming.context("accepting control connection")?;
+        if stopping.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        let request = match read_request::<ControlCommand>(&stream) {
+            Ok(request) => request,
+            Err(error) => {
+                write_message(
                     &mut stream,
                     &ControlReply {
-                        version: 1,
+                        protocol: Protocol::V1,
                         id: Value::Null,
                         ok: false,
                         state: None,
-                        error: Some("请求过大或读取失败".into()),
+                        error: Some(error.to_string()),
                     },
-                );
+                )?;
                 continue;
             }
-        }
-        match parse_envelope(line.trim()) {
-            Ok((version, id, cmd)) => {
-                if version != 1 {
-                    let _ = write_json_line(
-                        &mut stream,
-                        &ControlReply {
-                            version,
-                            id,
-                            ok: false,
-                            state: None,
-                            error: Some("仅支持控制协议 version=1".into()),
-                        },
-                    );
-                    continue;
-                }
-                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                if tx
-                    .send(PendingRequest {
-                        version,
-                        id: id.clone(),
-                        command: cmd,
-                        reply_tx,
-                    })
-                    .is_ok()
-                {
-                    wake.notify();
-                    if let Ok(reply) = reply_rx.recv_timeout(Duration::from_secs(3)) {
-                        let _ = write_json_line(&mut stream, &reply);
-                    }
-                }
-            }
-            Err(err) => {
-                let _ = write_json_line(
-                    &mut stream,
-                    &ControlReply {
-                        version: 1,
-                        id: Value::Null,
-                        ok: false,
-                        state: None,
-                        error: Some(format!("无效 JSON 命令: {err}")),
-                    },
-                );
-            }
-        }
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        queue
+            .send(PendingRequest {
+                id: request.id,
+                command: request.command,
+                reply_tx,
+            })
+            .context("queuing xr-files control command")?;
+        wake.notify();
+        let reply = reply_rx
+            .recv_timeout(Duration::from_secs(3))
+            .context("waiting for xr-files control command")?;
+        write_message(&mut stream, &reply)?;
     }
+    Ok(())
 }
 
-fn execute_command(
-    app: &mut SpatialFilesApp,
-    version: u32,
-    id: Value,
-    cmd: ControlCommand,
-) -> ControlReply {
+fn execute_command(app: &mut SpatialFilesApp, id: Value, cmd: ControlCommand) -> ControlReply {
     let outcome: Result<()> = (|| {
         match cmd {
             ControlCommand::Status => {}
@@ -266,14 +261,14 @@ fn execute_command(
 
     match outcome {
         Ok(()) => ControlReply {
-            version,
+            protocol: Protocol::V1,
             id,
             ok: true,
             state: Some(app.status_snapshot()),
             error: None,
         },
         Err(err) => ControlReply {
-            version,
+            protocol: Protocol::V1,
             id,
             ok: false,
             state: None,
@@ -282,57 +277,50 @@ fn execute_command(
     }
 }
 
-fn write_json_line(stream: &mut UnixStream, reply: &ControlReply) -> Result<()> {
-    let mut text = serde_json::to_string(reply)?;
-    text.push('\n');
-    stream.write_all(text.as_bytes())?;
-    stream.flush()?;
-    Ok(())
-}
-
-pub fn send_raw_command(socket_path: &Path, raw_json: &str) -> Result<String> {
+fn send_command(socket_path: &Path, command: ControlCommand) -> Result<Reply<Value>> {
     let mut stream = UnixStream::connect(socket_path)
-        .with_context(|| format!("连接 {} 失败", socket_path.display()))?;
+        .with_context(|| format!("connecting to {}", socket_path.display()))?;
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-    let mut line = raw_json.trim().to_string();
-    ensure!(!line.is_empty(), "控制指令不能为空");
-    line.push('\n');
-    stream.write_all(line.as_bytes())?;
-    stream.flush()?;
-    let mut reply = String::new();
-    BufReader::new(stream).read_line(&mut reply)?;
-    if reply.trim().is_empty() {
-        return Err(anyhow!("未收到控制端响应"));
-    }
-    Ok(reply.trim().to_string())
+    let request = Request {
+        protocol: Protocol::V1,
+        id: Value::String("xr-files-cli".into()),
+        command,
+    };
+    write_message(&mut stream, &request)?;
+    let reply: Reply<Value> = read_reply(&stream)?;
+    ensure!(
+        reply.id == request.id,
+        "control reply id does not match request"
+    );
+    Ok(reply)
 }
 
-/// Attempts to forward an initial path to an already-running `xr-files` instance.
-pub fn try_forward_open_to_existing(path: &Path) -> bool {
-    let sock = default_socket_path();
-    if !sock.exists() {
-        return false;
+/// CLI input is an application command; the socket always carries the strict SDK envelope.
+pub fn send_raw_command(socket_path: &Path, raw_json: &str) -> Result<String> {
+    let command = serde_json::from_str(raw_json).context("parsing xr-files CLI command")?;
+    serde_json::to_string(&send_command(socket_path, command)?)
+        .context("encoding xr-files CLI reply")
+}
+
+pub fn try_forward_open_to_existing(path: &Path) -> Result<bool> {
+    let socket = default_socket_path();
+    if !socket.exists() {
+        return Ok(false);
     }
-    let abs = if path.is_absolute() {
+    let absolute = if path.is_absolute() {
         path.to_path_buf()
-    } else if let Ok(cwd) = env::current_dir() {
-        cwd.join(path)
     } else {
-        return false;
+        env::current_dir()?.join(path)
     };
-    let req = serde_json::json!({
-        "version": 1,
-        "id": "forward",
-        "command": {
-            "op": "open",
-            "path": abs.to_string_lossy(),
-        }
-    });
-    if let Ok(resp) = send_raw_command(&sock, &req.to_string()) {
-        if let Ok(v) = serde_json::from_str::<Value>(&resp) {
-            return v["ok"].as_bool() == Some(true);
-        }
+    let response = send_command(
+        &socket,
+        ControlCommand::Open {
+            path: absolute.to_string_lossy().into_owned(),
+        },
+    )?;
+    if let Some(error) = response.error {
+        bail!("forwarding xr-files open failed: {error}");
     }
-    false
+    Ok(true)
 }

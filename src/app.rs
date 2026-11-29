@@ -10,13 +10,11 @@ use crate::{
     layout::{self, Header, Rect},
     preview::{AsyncPreviewer, MeshVertex, MipmappedRgba},
     renderer::THUMB_LAYERS,
-    simd::{self, SoaAabbBatch},
     spatial::{
         arc_panel_pose, center_eye_position, quat_forward, quat_from_yaw_pitch, quat_mul,
         quat_rotate_vec3, user_facing_orientation, vec3_add, vec3_dot, vec3_len, vec3_normalize,
         vec3_scale, vec3_sub, EyeView, Pose3D,
     },
-    text::{FontWeight, GlyphAtlas},
     treemap3d::{self, TreemapBlock},
 };
 use anyhow::Result;
@@ -26,6 +24,11 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     time::{Duration, Instant},
+};
+use xr_app_sdk::radial::{radial_sector, sector_center};
+use xr_app_sdk::{
+    simd::{self, SoaAabbBatch},
+    text::{FontWeight, GlyphAtlas},
 };
 
 pub const CARDS_PER_PAGE: usize = 6;
@@ -2397,12 +2400,12 @@ impl SpatialFilesApp {
             if !self.radial_sector_enabled(sector) {
                 continue;
             }
-            let theta = std::f32::consts::FRAC_PI_2 - sector as f32 * std::f32::consts::PI / 3.0;
+            let center = sector_center(sector, 0.115);
             let selected = active == Some(sector);
             self.emit_orb(
                 scene,
                 &pose,
-                [theta.cos() * 0.115, theta.sin() * 0.115, 0.012],
+                [center[0], center[1], 0.012],
                 0.076 * if selected { 1.22 } else { 1.0 },
                 icon,
                 HitAction::RadialSector(sector),
@@ -2760,18 +2763,6 @@ fn ray_plane_point(
     }
     let t = vec3_dot(vec3_sub(point, origin), normal) / denominator;
     (t > 0.0 && t.is_finite()).then(|| vec3_add(origin, vec3_scale(dir, t)))
-}
-
-fn radial_sector(offset: [f32; 2]) -> Option<usize> {
-    if offset[0].hypot(offset[1]) < 0.032 {
-        return None;
-    }
-    let angle = offset[1].atan2(offset[0]);
-    Some(
-        ((std::f32::consts::FRAC_PI_2 - angle) / (std::f32::consts::PI / 3.0))
-            .round()
-            .rem_euclid(6.0) as usize,
-    )
 }
 
 fn short_display_stem(entry: &FileEntry) -> String {

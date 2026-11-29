@@ -63,3 +63,15 @@ xr-files ctl '{"op":"mkdir","name":"空间工作区"}'
 xr-files ctl '{"op":"undo"}'
 xr-files ctl '{"op":"quit"}'
 ```
+
+Lumen L2 应用生产者分支将 SIMD 批量射线求交、预乘 RGBA Mipmap、字形图集和六扇区轮盘几何集中到工作区的 [`xr-app-sdk`](crates/xr-app-sdk)。应用直接消费该 crate，原 `src/simd.rs` 与 `src/text.rs` 已移除；轮盘绘制与命中使用同一份扇区定义。
+
+控制 socket 统一使用 `xr-app-control.v1`，仅接收有界、换行结束的 JSON envelope：
+
+```json
+{"protocol":"xr-app-control.v1","id":"request-1","command":{"op":"status"}}
+```
+
+CLI 接收上面的简短应用命令并包装为此 envelope。回复保留同一 `protocol` 和 `id`，使用 `ok` 加 `state` 或 `error` 表达结果。共享 Rust 类型和唯一的消息边界解析位于 `xr-app-sdk::control`；控制端点绑定、传输和执行错误会向调用方返回。
+
+此分支尚未完成 DMA-BUF 图像输出：当前 Wayland 后端仍使用原有 GPU→CPU→`wl_shm` 传输。后续须先取得 `xr-wayland` 的 modifier 协商、DMA-BUF 导入与 acquire/release timeline 消费契约，再接入以外部内存分配创建的 Vulkan 图像和 wgpu HAL。现有 wgpu 普通设备/纹理分配不能直接当作可导出的 Linux DMA-BUF；本分支不广播未经验证的导出能力，也不以软件传输冒充零拷贝验收。

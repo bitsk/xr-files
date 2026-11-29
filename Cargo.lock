@@ -2451,10 +2451,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
+name = "xr-app-sdk"
+version = "1.0.0"
+dependencies = [
+ "ab_glyph",
+ "anyhow",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "xr-files"
 version = "0.2.3"
 dependencies = [
- "ab_glyph",
  "anyhow",
  "ash",
  "bytemuck",
@@ -2468,6 +2477,7 @@ dependencies = [
  "wayland-protocols",
  "wgpu",
  "winit",
+ "xr-app-sdk",
  "xr-shell-protocols",
 ]
 

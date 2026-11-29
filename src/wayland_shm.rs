@@ -16,7 +16,6 @@ use crate::{
     fs_ops::ClipboardOp,
     renderer::WgpuSpatialRenderer,
     spatial::{ray_from_window_ndc, Pose3D},
-    text::GlyphAtlas,
 };
 use anyhow::{ensure, Context, Result};
 use std::{
@@ -38,6 +37,7 @@ use wayland_protocols::xdg::{
     decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
     shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
 };
+use xr_app_sdk::text::GlyphAtlas;
 
 const DEFAULT_WIDTH: u32 = 1600;
 const DEFAULT_HEIGHT: u32 = 900;
@@ -331,7 +331,7 @@ pub fn run_wayland_shm(
         }
 
         if let Some(ctl) = control {
-            state.needs_redraw |= ctl.poll_and_apply(app);
+            state.needs_redraw |= ctl.poll_and_apply(app)?;
         }
         if app.shutdown_requested() {
             break;
@@ -374,7 +374,7 @@ pub fn run_wayland_shm(
             if fds[2].revents != 0 {
                 if let Some(ctl) = control {
                     ctl.wake.drain();
-                    state.needs_redraw |= ctl.poll_and_apply(app);
+                    state.needs_redraw |= ctl.poll_and_apply(app)?;
                 }
             }
         }

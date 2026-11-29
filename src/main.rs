@@ -8,13 +8,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use xr_app_sdk::{simd, text::GlyphAtlas};
 use xr_files::{
     app::{HandControllerInput, SpatialFilesApp, ViewMode},
     control::{self, ControlServer},
     renderer::WgpuSpatialRenderer,
-    simd,
     spatial::{EyeView, Pose3D},
-    text::GlyphAtlas,
     wayland_shm, window_mode, xr_runtime,
 };
 
@@ -114,7 +113,7 @@ fn main() -> Result<()> {
     // Forward target path to an already-running xr-files session if present
     if mode != RunMode::Headless {
         if let Some(ref target) = initial_path {
-            if control::try_forward_open_to_existing(target) {
+            if control::try_forward_open_to_existing(target)? {
                 return Ok(());
             }
         }
@@ -128,7 +127,7 @@ fn main() -> Result<()> {
         app.set_search_query(q);
     }
 
-    let ctl = ControlServer::bind_default().ok();
+    let ctl = Some(ControlServer::bind_default()?);
 
     match mode {
         RunMode::Headless => run_headless(&mut app, ctl.as_ref(), max_seconds, capture_dir),
@@ -212,7 +211,7 @@ fn run_headless(
 
     let last_stereo = loop {
         if let Some(ctl) = control {
-            ctl.poll_and_apply(app);
+            ctl.poll_and_apply(app)?;
         }
         let scene = app.step_and_build_scene(&eyes, &hands, &mut glyphs);
         let _ = app.take_haptics();

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Cross-architecture SIMD acceleration kernels for `xr-files`:
+//! Cross-architecture SIMD acceleration kernels for spatial applications:
 //! - `x86_64`: Runtime-dispatched AVX2 (256-bit) with baseline SSE2 (128-bit)
 //! - `aarch64`: Hardware NEON (128-bit)
 //! - Portable scalar fallback (for `riscv64` and parity verification)

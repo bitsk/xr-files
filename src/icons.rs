@@ -2,7 +2,8 @@
 //! Procedural supersampled UKUI XR "Qingkong" (`晴空`) 2.5D squircle & golden folder icons,
 //! tintable crisp vector SDF spatial UI icon atlas (`UiIcon`), and fallback 360° Qingkong panorama.
 
-use crate::{fs_ops::FileKind, preview::MipmappedRgba, simd};
+use crate::{fs_ops::FileKind, preview::MipmappedRgba};
+use xr_app_sdk::simd;
 
 pub const BUILTIN_ICON_COUNT: u32 = 38;
 const ICON_EDGE: u32 = 256;

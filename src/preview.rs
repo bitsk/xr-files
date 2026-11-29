@@ -4,10 +4,7 @@
 //! - SIMD file entropy, line count, UTF-8 code/text excerpt & binary hex preview
 //! - Pure-Rust 3D mesh loader for `.obj`, ASCII/binary `.stl`, and `.glb` (glTF 2.0)
 
-use crate::{
-    fs_ops::{FileEntry, FileKind},
-    simd::{self, ByteInspection},
-};
+use crate::fs_ops::{FileEntry, FileKind};
 use anyhow::{bail, ensure, Context, Result};
 use bytemuck::{Pod, Zeroable};
 use serde_json::Value;
@@ -19,6 +16,7 @@ use std::{
     sync::mpsc::{self, Receiver, Sender},
     thread,
 };
+use xr_app_sdk::simd::{self, ByteInspection};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]

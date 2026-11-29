@@ -6,10 +6,14 @@ rust-version = "1.88"
 license = "GPL-3.0-or-later"
 description = "3D spatial file manager for the openKylin XR desktop (Rust / wgpu / SIMD)"
 
+[workspace]
+members = ["crates/xr-app-sdk"]
+resolver = "2"
+
 [dependencies]
+xr-app-sdk = { version = "=1.0.0", path = "crates/xr-app-sdk" }
 xr-shell-protocols = { version = "=0.2.0", path = "../xr-shell/protocols" }
 anyhow = "1"
-ab_glyph = "0.2"
 ash = { version = "0.38", default-features = false, features = ["loaded", "debug", "std"] }
 bytemuck = { version = "1.21", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "ico"] }

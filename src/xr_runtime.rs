@@ -8,9 +8,9 @@ use crate::{
     control::ControlServer,
     renderer::WgpuSpatialRenderer,
     spatial::EyeView,
-    text::GlyphAtlas,
     xr_input::XrControllers,
 };
+use xr_app_sdk::text::GlyphAtlas;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use ash::{vk, vk::Handle};
 use openxr as xr;
@@ -239,7 +239,7 @@ pub fn run_openxr(
             }
 
             if let Some(ctl) = control {
-                ctl.poll_and_apply(app);
+                ctl.poll_and_apply(app)?;
             }
             if let Some(ref rf) = recenter_file {
                 if rf.exists() {

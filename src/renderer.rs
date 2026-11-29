@@ -9,14 +9,16 @@ use crate::{
     app::{FrameScene, QuadInstance, SolidVertex},
     icons::{self, BUILTIN_ICON_COUNT},
     preview::MipmappedRgba,
-    simd,
     spatial::{mat4_view_proj, quat_normalize, EyeView},
-    text::{GlyphAtlas, ATLAS_SIZE},
 };
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use std::{env, path::Path};
 use wgpu::util::DeviceExt;
+use xr_app_sdk::{
+    simd,
+    text::{GlyphAtlas, ATLAS_SIZE},
+};
 
 pub const THUMB_SIZE: u32 = 256;
 pub const THUMB_LAYERS: u32 = 96;

@@ -8,44 +8,59 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use xr_shell_protocols::Client;
+use xr_component_ipc::Client;
 
-pub struct DesktopFeedback(Option<SyncSender<(Instant, &'static str)>>);
+use anyhow::{ensure, Context, Result};
+use xr_protocols::Role;
+
+pub struct DesktopFeedback {
+    sender: Option<SyncSender<(Instant, &'static str)>>,
+    worker: Option<thread::JoinHandle<Result<()>>>,
+}
+
 impl DesktopFeedback {
-    pub fn connect() -> Self {
-        // Shell is outside the component's private Wayland runtime directory.
-        // SAFETY: geteuid has no preconditions and does not mutate process state.
+    pub fn connect() -> Result<Self> {
         let uid = unsafe { libc::geteuid() };
-        let socket = PathBuf::from(format!("/run/user/{uid}/xr-desktop/shell.sock"));
-        Self::connect_path(socket)
+        Self::connect_path(PathBuf::from(format!(
+            "/run/user/{uid}/xr-desktop/shell.sock"
+        )))
     }
-
-    fn connect_path(socket: PathBuf) -> Self {
-        if !socket.metadata().is_ok_and(|m| m.file_type().is_socket()) {
-            return Self(None);
+    fn connect_path(socket: PathBuf) -> Result<Self> {
+        match socket.metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    sender: None,
+                    worker: None,
+                })
+            }
+            metadata => ensure!(
+                metadata
+                    .context("stat desktop feedback socket")?
+                    .file_type()
+                    .is_socket(),
+                "desktop feedback path is not a socket"
+            ),
         }
         let (tx, rx) = mpsc::sync_channel::<(Instant, &'static str)>(1);
         let worker = thread::Builder::new()
             .name("xr-files-feedback".into())
             .spawn(move || {
-                let mut client = None;
+                let endpoint = format!("xr-files-{}", std::process::id());
+                let mut client = Client::connect(
+                    &socket,
+                    &endpoint,
+                    Role::SpatialApplet,
+                    &["core.v1", "window.v1"],
+                )?;
                 loop {
                     let (at, kind) = match rx.recv_timeout(Duration::from_millis(20)) {
                         Ok(event) => event,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            // The shared client also negotiates state notifications.
-                            // Drain them while idle so this consumer cannot stall Shell.
-                            let healthy = client.as_ref().is_none_or(|c: &Client| loop {
-                                match c.recv(0) {
-                                    Ok(Some(packet))
-                                        if packet.message["type"] != "SessionEnding" => {}
-                                    Ok(None) => return true,
-                                    _ => return false,
+                            while let Some(packet) = client.recv(0)? {
+                                if packet.message["type"] == "SessionEnding" {
+                                    return Ok(());
                                 }
-                            });
-                            if !healthy {
-                                client = None;
                             }
                             continue;
                         }
@@ -53,62 +68,83 @@ impl DesktopFeedback {
                     if at.elapsed() > Duration::from_millis(100) {
                         continue;
                     }
-                    if client.is_none() {
-                        client =
-                            Client::connect(&socket, "system_ui", &["core.v1", "window.v1"]).ok();
-                    }
-                    let Some(connection) = client.as_mut() else {
-                        continue;
-                    };
-                    // A reconnect/handshake may outlive the event; never replay it.
-                    if at.elapsed() > Duration::from_millis(100) {
-                        continue;
-                    }
-                    let payload = serde_json::json!({"app_id":"org.openkylin.XRFiles","kind":kind});
-                    let result = (|| -> anyhow::Result<()> {
-                        let request = connection.send("ApplicationFeedback", payload, &[])?;
-                        let deadline = Instant::now() + Duration::from_millis(100);
-                        while Instant::now() < deadline {
-                            if let Some(packet) = connection.recv(10)? {
-                                anyhow::ensure!(
-                                    packet.message["type"] != "SessionEnding",
-                                    "desktop ended"
+                    let request = client.send(
+                        "ApplicationFeedback",
+                        serde_json::json!({"app_id":"org.openkylin.XRFiles","kind":kind}),
+                        &[],
+                    )?;
+                    let deadline = Instant::now() + Duration::from_millis(100);
+                    loop {
+                        ensure!(
+                            Instant::now() < deadline,
+                            "desktop feedback acknowledgement timed out"
+                        );
+                        if let Some(packet) = client.recv(10)? {
+                            if packet.message["type"] == "SessionEnding" {
+                                return Ok(());
+                            }
+                            if packet.message["request_id"] == request {
+                                ensure!(
+                                    packet.message["type"] == "RequestResult",
+                                    "feedback rejected: {}",
+                                    packet.message
                                 );
-                                if packet.message["request_id"] == request {
-                                    return Ok(());
-                                }
+                                break;
                             }
                         }
-                        anyhow::bail!("feedback reply timed out")
-                    })();
-                    if result.is_err() {
-                        client = None;
                     }
                 }
-            });
-        Self(worker.ok().map(|_| tx))
+            })?;
+        Ok(Self {
+            sender: Some(tx),
+            worker: Some(worker),
+        })
     }
-    pub fn emit(&self, events: [Option<HapticEvent>; 2]) {
-        let Some(tx) = &self.0 else { return };
-        // Primary/grip already receive feedback from Shell's surface routing.
-        let kind = if events.contains(&Some(HapticEvent::ContextMenu)) {
-            Some("context")
-        } else if events.contains(&Some(HapticEvent::HoverTick)) {
-            Some("hover")
-        } else {
-            None
+
+    pub fn emit(&mut self, events: [Option<HapticEvent>; 2]) -> Result<()> {
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+        {
+            self.sender = None;
+            return self
+                .worker
+                .take()
+                .unwrap()
+                .join()
+                .map_err(|_| anyhow::anyhow!("desktop feedback thread panicked"))?;
+        }
+        let Some(tx) = &self.sender else {
+            return Ok(());
         };
-        if let Some(kind) = kind {
-            let _ = tx.try_send((Instant::now(), kind));
+        let kind = if events.contains(&Some(HapticEvent::ContextMenu)) {
+            "context"
+        } else if events.contains(&Some(HapticEvent::HoverTick)) {
+            "hover"
+        } else {
+            return Ok(());
+        };
+        match tx.try_send((Instant::now(), kind)) {
+            Ok(()) | Err(mpsc::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.sender = None;
+                let worker = self
+                    .worker
+                    .take()
+                    .context("missing desktop feedback worker")?;
+                worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("desktop feedback thread panicked"))?
+            }
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc;
-    use xr_shell_protocols::SeqPacket;
+    use xr_component_ipc::SeqPacket;
 
     #[test]
     fn feedback_reuses_canonical_connection_and_never_blocks_or_replays_stale_input() {
@@ -144,20 +180,22 @@ mod tests {
             thread::sleep(Duration::from_millis(180));
             assert!(listener.accept().unwrap().is_none());
         });
-        let feedback = DesktopFeedback::connect_path(path);
-        feedback.emit([Some(HapticEvent::ContextMenu), None]);
+        let mut feedback = DesktopFeedback::connect_path(path).unwrap();
+        feedback
+            .emit([Some(HapticEvent::ContextMenu), None])
+            .unwrap();
         received.recv_timeout(Duration::from_secs(2)).unwrap();
-        feedback.emit([Some(HapticEvent::HoverTick), None]);
+        feedback.emit([Some(HapticEvent::HoverTick), None]).unwrap();
         received.recv_timeout(Duration::from_secs(2)).unwrap();
         feedback
-            .0
+            .sender
             .as_ref()
             .unwrap()
             .try_send((Instant::now() - Duration::from_secs(1), "hover"))
             .unwrap();
         let start = Instant::now();
         for _ in 0..500 {
-            feedback.emit([Some(HapticEvent::HoverTick), None]);
+            feedback.emit([Some(HapticEvent::HoverTick), None]).unwrap();
         }
         assert!(start.elapsed() < Duration::from_millis(50));
         server.join().unwrap();

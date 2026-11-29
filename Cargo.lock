@@ -2451,6 +2451,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
+name = "xr-component-ipc"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "serde_json",
+ "xr-protocols",
+]
+
+[[package]]
 name = "xr-files"
 version = "0.2.3"
 dependencies = [
@@ -2468,18 +2479,13 @@ dependencies = [
  "wayland-protocols",
  "wgpu",
  "winit",
- "xr-shell-protocols",
+ "xr-component-ipc",
+ "xr-protocols",
 ]
 
 [[package]]
-name = "xr-shell-protocols"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "libc",
- "serde",
- "serde_json",
-]
+name = "xr-protocols"
+version = "1.0.0"
 
 [[package]]
 name = "zerocopy"

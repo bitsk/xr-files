@@ -10,7 +10,7 @@ openKylin XR 的原生三维空间文件管理器，用于替代传统 2D 平面
    - 256² 图标与卡片缩略图、512² Quick Look 纹理、最高 96px 字形光栅及 SIMD mipmap。没有整窗底板、Hero 横幅或常驻右栏；文件夹悬停异步展开最多三张扇形子项预览。
    - 3D 体积星图保留为按需切换视图。HyperSpace 为本应用取消矩形外沿和阴影，继续提供统一拖拽、缩放、弯折、最小化与关闭。
 
-2. **跨平台硬件 SIMD 加速 (`src/simd.rs`)**
+2. **跨平台硬件 SIMD 加速 (`crates/xr-app-sdk/src/simd.rs`)**
    - 自动按目标架构启用 `x86_64` **AVX2 / SSE2**、`aarch64` **NEON**，并提供 `riscv64` 精确标量回退：
      - **SoA 三维射线包围盒批量求交 (`SoaAabbBatch`)**：8 路/4 路并行求交，内置 `3.2°` 远场动态热区容差，并严格遵循 `AUDIT-01` 同平面真实几何命中绝对优先于扩展热区。
      - **SIMD 大小写折叠子串与边界模糊匹配**：极速过滤与排序海量目录条目。
@@ -29,17 +29,25 @@ openKylin XR 的原生三维空间文件管理器，用于替代传统 2D 平面
 
 ## 构建、测试与打包
 
-构建无需外部 `glslangValidator` 或 Cairo/Pango 头依赖（纯 Rust WGSL + `ab_glyph` 字形光栅）：
+在 Lumen 的 `lumen/l2-app-dmabuf` 外部工作树构建。应用共享库来自本工作区的 `crates/xr-app-sdk`。`xr-protocols` 和 `xr-component-ipc` 分别来自相邻 `../xr-shell/protocols` 和 `../xr-shell/component-ipc`，使用 Lumen `ROADMAP.json` 锁定的 `lumen/l1-convergence` 提交。窗口着色器使用 WGSL，字形使用纯 Rust 的 `ab_glyph`。
+
+按 `openkylin-xr-1.0-lumen/prototypes/README.md` 准备统一的 vendor 快照，将 `LUMEN_BUILD_ROOT` 指向源码树外的持久磁盘构建目录。在 xr-files 工作树执行
 
 ```sh
-CARGO_TARGET_DIR=/tmp/xr-files-tests cargo test --locked
+: "${LUMEN_BUILD_ROOT:?请设置磁盘构建目录}"
+export CARGO_HOME="$LUMEN_BUILD_ROOT/cargo-home"
+export CARGO_TARGET_DIR="$LUMEN_BUILD_ROOT/target"
+export RUSTFLAGS="-D warnings"
+cargo --config "$LUMEN_BUILD_ROOT/vendor.toml" test --workspace --offline --locked
 ```
 
-正式构建和 Debian 打包由 `xr-image-tools` 从已提交的组件锁导出源码，输出目录必须位于源码树外：
+ARM64 产物还需锁定的目标 sysroot、Wayland 开发库和交叉链接器。装载该交叉环境后执行
 
 ```sh
-python3 ../xr-image-tools/tools/components.py build --profile files --output /tmp/xr-files-build --only xr-files
+cargo --config "$LUMEN_BUILD_ROOT/vendor.toml" build --workspace --offline --locked --release --target aarch64-unknown-linux-gnu
 ```
+
+通过 `xr-image-tools` 打包时，使用包含本次应用和协议提交的 Lumen 组件锁，输出到 `$LUMEN_BUILD_ROOT` 下的包目录，并传入 `XR_CARGO_TARGET_DIR="$CARGO_TARGET_DIR"`。
 
 测试包含径向拨盘/长按取消、防抖锁、跨目录暂存投放与撤销、异步目录透视、模型手腕旋转、热区/字号、真实离屏双目视差，以及 Argb8888 四角透明和全帧预乘不变量。可设置 `XR_FILES_TEST_CAPTURE_DIR` 导出 GPU 测试图；这些离屏结果不代替实机扫描输出或佩戴验收。
 
@@ -47,10 +55,10 @@ python3 ../xr-image-tools/tools/components.py build --profile files --output /tm
 
 ```sh
 xr-files                          # 默认与 HyperSpace 空间桌面 (xr-wayland) 或桌面窗口共存
-xr-files --window ~/Documents     # 强制以空间桌面共存面板模式运行 (GPU 渲染 -> wl_shm Argb8888 预乘透明合成)
+xr-files --window ~/Documents     # 强制以空间桌面共存面板模式运行 (Wayland 会话中使用 Vulkan WSI 预乘透明交换链)
 xr-files --xr ~/Documents         # 显式以独立前景 OpenXR 双目立体会话运行 (含 BLEND_TEXTURE_SOURCE_ALPHA)
 xr-files --treemap ~              # 启动时直接进入 3D 体积星图视图
-xr-files --headless --capture-dir /tmp/xr-files-cap
+xr-files --headless --capture-dir "$LUMEN_BUILD_ROOT/xr-files-cap"
 ```
 
 运行期间提供本地控制 socket `$XDG_RUNTIME_DIR/xr-files/control.sock`（权限 `0600`）：
@@ -74,4 +82,8 @@ Lumen L2 应用生产者分支将 SIMD 批量射线求交、预乘 RGBA Mipmap�
 
 CLI 接收上面的简短应用命令并包装为此 envelope。回复保留同一 `protocol` 和 `id`，使用 `ok` 加 `state` 或 `error` 表达结果。共享 Rust 类型和唯一的消息边界解析位于 `xr-app-sdk::control`；控制端点绑定、传输和执行错误会向调用方返回。
 
-此分支尚未完成 DMA-BUF 图像输出：当前 Wayland 后端仍使用原有 GPU→CPU→`wl_shm` 传输。后续须先取得 `xr-wayland` 的 modifier 协商、DMA-BUF 导入与 acquire/release timeline 消费契约，再接入以外部内存分配创建的 Vulkan 图像和 wgpu HAL。现有 wgpu 普通设备/纹理分配不能直接当作可导出的 Linux DMA-BUF；本分支不广播未经验证的导出能力，也不以软件传输冒充零拷贝验收。
+## 空间桌面窗口的提交与输入
+
+在同一 XDG 会话设置 `WAYLAND_DISPLAY` 并启动 `xr-files --window`。应用创建 xdg-toplevel，要求窗口服务提供 `zwp_linux_dmabuf_v1` v4 的格式反馈及 `wp_linux_drm_syncobj_manager_v1`。wgpu 使用 Vulkan 将预乘 RGBA/BGRA 直接绘入交换链图像。Mesa Wayland WSI 根据合成器反馈选择格式与 modifier，导出 DMA-BUF，并提交真实 acquire/release timeline 点。窗口服务转发给合成器采样，GPU 归还缓冲后才能复用。缺少所需协议、格式或预乘透明能力会报错。
+
+桌面窗口接收该 Wayland seat 的 `wl_pointer` 和 `wl_keyboard` 事件。空间桌面负责射线命中、抓握移窗和缩放，并将指针坐标、按键和滚轮交给应用。触觉请求经同一 `XDG_RUNTIME_DIR` 下的 `xr-desktop/shell.sock` 送回 Shell。独立 OpenXR 会话直接读取手柄动作，可用 `--xr` 显式启动。

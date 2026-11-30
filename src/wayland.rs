@@ -1,14 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Native GPU-to-Wayland `wl_shm` (`Argb8888` premultiplied) Client Backend for `xr-files`.
-//!
-//! Designed specifically for seamless coexistence inside **HyperSpace (`xr-shell` + `xr-window-server`)**:
-//! - Preserves HyperSpace's 360° Qingkong background, 3-island Dock (`xr-dock`), Control Center, and
-//!   other open windows without taking exclusive ownership of the OpenXR session.
-//! - Uses `xdg_toplevel` (`app_id = "org.openkylin.XRFiles"`) + premultiplied `wl_shm::Format::Argb8888`
-//!   so `xr-shell` automatically provides unified spatial window drag, corner/two-hand resize,
-//!   cylindrical curve (`弯折`), minimize, and close controls!
-//! - Renders hardware-accelerated 3D volumetric treemap, 3D rotating `.obj/.stl/.glb` holograms,
-//!   frosted Qingkong glass, and supersampled SDF icons on Vulkan (`Turnip Adreno 650` / desktop GPU).
+//! Wayland desktop presentation using the native Vulkan WSI swapchain.
 
 use crate::{
     app::{HandControllerInput, PromptMode, SpatialFilesApp, ViewMode},
@@ -19,19 +10,14 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use std::{
-    ffi::CString,
-    io,
-    os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
-    ptr,
+    os::fd::AsRawFd,
+    ptr::NonNull,
     time::{Duration, Instant},
 };
 use wayland_client::{
     delegate_noop,
-    protocol::{
-        wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
-    },
-    Connection, Dispatch, EventQueue, QueueHandle, WEnum,
+    protocol::{wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface},
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
 };
 use wayland_protocols::xdg::{
     decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
@@ -48,142 +34,10 @@ const BTN_MIDDLE: u32 = 0x112;
 const BTN_SIDE: u32 = 0x113;
 const BTN_EXTRA: u32 = 0x114;
 
-struct ShmSlot {
-    buffer: wl_buffer::WlBuffer,
-    busy: bool,
-}
-
-struct ShmDoublePool {
-    fd: OwnedFd,
-    map_ptr: *mut u8,
-    map_len: usize,
-    pool: wl_shm_pool::WlShmPool,
-    slots: [ShmSlot; 2],
-    width: u32,
-    height: u32,
-    next_idx: usize,
-}
-
-impl ShmDoublePool {
-    fn create(
-        shm: &wl_shm::WlShm,
-        qh: &QueueHandle<WaylandState>,
-        width: u32,
-        height: u32,
-    ) -> Result<Self> {
-        let width = width.clamp(320, 4096);
-        let height = height.clamp(240, 4096);
-        let stride = (width as usize) * 4;
-        let frame_bytes = stride * (height as usize);
-        let total_bytes = frame_bytes * 2;
-
-        let name = CString::new("xr-files-wl-shm")?;
-        // SAFETY: Creates an anonymous close-on-exec shared-memory file sized to two RGBA frames.
-        let raw_fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
-        if raw_fd < 0 {
-            return Err(io::Error::last_os_error()).context("memfd_create 失败");
-        }
-        // SAFETY: `raw_fd` was just returned by `memfd_create`.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-        if unsafe { libc::ftruncate(fd.as_raw_fd(), total_bytes as libc::off_t) } < 0 {
-            return Err(io::Error::last_os_error()).context("ftruncate wl_shm 池失败");
-        }
-        // SAFETY: Maps `total_bytes` of our private memfd for CPU write + compositor `wl_shm` read.
-        let map_ptr = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                total_bytes,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd.as_raw_fd(),
-                0,
-            )
-        };
-        if map_ptr == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error()).context("mmap wl_shm 池失败");
-        }
-
-        let borrowed = unsafe { BorrowedFd::borrow_raw(fd.as_raw_fd()) };
-        let pool = shm.create_pool(borrowed, total_bytes as i32, qh, ());
-        let b0 = pool.create_buffer(
-            0,
-            width as i32,
-            height as i32,
-            stride as i32,
-            wl_shm::Format::Argb8888,
-            qh,
-            0usize,
-        );
-        let b1 = pool.create_buffer(
-            frame_bytes as i32,
-            width as i32,
-            height as i32,
-            stride as i32,
-            wl_shm::Format::Argb8888,
-            qh,
-            1usize,
-        );
-
-        Ok(Self {
-            fd,
-            map_ptr: map_ptr as *mut u8,
-            map_len: total_bytes,
-            pool,
-            slots: [
-                ShmSlot {
-                    buffer: b0,
-                    busy: false,
-                },
-                ShmSlot {
-                    buffer: b1,
-                    busy: false,
-                },
-            ],
-            width,
-            height,
-            next_idx: 0,
-        })
-    }
-
-    fn acquire_slot(&mut self) -> (usize, &wl_buffer::WlBuffer, &mut [u8]) {
-        let idx = if !self.slots[self.next_idx].busy {
-            self.next_idx
-        } else if !self.slots[1 - self.next_idx].busy {
-            1 - self.next_idx
-        } else {
-            // `xr-wayland` copies `wl_shm` bytes synchronously before returning `release`,
-            // so fallback to `next_idx` remains safe even if release is still in flight.
-            self.next_idx
-        };
-        self.next_idx = 1 - idx;
-        self.slots[idx].busy = true;
-        let frame_bytes = (self.width as usize) * (self.height as usize) * 4;
-        let offset = idx * frame_bytes;
-        // SAFETY: `map_ptr` points to `2 * frame_bytes` valid mapped bytes for the lifetime of `Self`.
-        let slice =
-            unsafe { std::slice::from_raw_parts_mut(self.map_ptr.add(offset), frame_bytes) };
-        (idx, &self.slots[idx].buffer, slice)
-    }
-}
-
-impl Drop for ShmDoublePool {
-    fn drop(&mut self) {
-        self.slots[0].buffer.destroy();
-        self.slots[1].buffer.destroy();
-        self.pool.destroy();
-        if !self.map_ptr.is_null() && self.map_len > 0 {
-            // SAFETY: Unmaps the exact region mapped in `ShmDoublePool::create`.
-            unsafe {
-                let _ = libc::munmap(self.map_ptr as *mut _, self.map_len);
-            }
-        }
-        let _ = &self.fd;
-    }
-}
-
 struct WaylandState {
     compositor: Option<wl_compositor::WlCompositor>,
-    shm: Option<wl_shm::WlShm>,
+    dmabuf_feedback: bool,
+    explicit_sync: bool,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
     decoration_mgr: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     seat: Option<wl_seat::WlSeat>,
@@ -194,7 +48,6 @@ struct WaylandState {
     xdg_surface: Option<xdg_surface::XdgSurface>,
     toplevel: Option<xdg_toplevel::XdgToplevel>,
     decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
-    pool: Option<ShmDoublePool>,
 
     configured: bool,
     closed: bool,
@@ -218,7 +71,8 @@ impl WaylandState {
     fn new() -> Self {
         Self {
             compositor: None,
-            shm: None,
+            dmabuf_feedback: false,
+            explicit_sync: false,
             wm_base: None,
             decoration_mgr: None,
             seat: None,
@@ -228,7 +82,7 @@ impl WaylandState {
             xdg_surface: None,
             toplevel: None,
             decoration: None,
-            pool: None,
+
             configured: false,
             closed: false,
             target_width: DEFAULT_WIDTH,
@@ -248,7 +102,7 @@ impl WaylandState {
     }
 }
 
-pub fn run_wayland_shm(
+pub fn run_wayland(
     app: &mut SpatialFilesApp,
     control: Option<&ControlServer>,
     max_seconds: Option<u64>,
@@ -267,7 +121,10 @@ pub fn run_wayland_shm(
         .compositor
         .clone()
         .context("Wayland 合成器缺少 wl_compositor")?;
-    let shm = state.shm.clone().context("Wayland 合成器缺少 wl_shm")?;
+    ensure!(
+        state.dmabuf_feedback && state.explicit_sync,
+        "Wayland compositor must offer DMA-BUF feedback and DRM syncobj timelines"
+    );
     let wm_base = state
         .wm_base
         .clone()
@@ -303,17 +160,84 @@ pub fn run_wayland_shm(
         "Wayland xdg_surface 未完成初始 Configure 握手"
     );
 
-    let mut renderer = WgpuSpatialRenderer::new_headless()
-        .context("初始化 Vulkan 空间渲染器 (WgpuSpatialRenderer) 失败")?;
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN,
+        ..Default::default()
+    });
+    // libwayland owns both handles. The connection and the surface stay alive until the
+    // wgpu surface is dropped, including early returns and compositor resize.
+    let wl_surface = state
+        .surface
+        .as_ref()
+        .context("missing xdg surface")?
+        .clone();
+    let display_handle = wgpu::rwh::WaylandDisplayHandle::new(
+        NonNull::new(conn.backend().display_ptr().cast()).context("invalid wl_display")?,
+    );
+    let window_handle = wgpu::rwh::WaylandWindowHandle::new(
+        NonNull::new(wl_surface.id().as_ptr().cast()).context("invalid wl_surface")?,
+    );
+    let target = unsafe {
+        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: display_handle.into(),
+            raw_window_handle: window_handle.into(),
+        })
+    }?;
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        compatible_surface: Some(&target),
+        force_fallback_adapter: false,
+        ..Default::default()
+    }))
+    .context("no Vulkan presentation adapter")?;
+    ensure!(
+        adapter.get_info().device_type != wgpu::DeviceType::Cpu,
+        "desktop DMA-BUF needs a hardware Vulkan adapter"
+    );
+    let caps = target.get_capabilities(&adapter);
+    eprintln!(
+        "XR_FILES_WSI adapter={:?} formats={:?} alpha_modes={:?}",
+        adapter.get_info().name,
+        caps.formats,
+        caps.alpha_modes
+    );
+    let format = caps
+        .formats
+        .iter()
+        .copied()
+        .find(|f| {
+            matches!(
+                f.remove_srgb_suffix(),
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+            )
+        })
+        .context("Wayland Vulkan swapchain has no BGRA/RGBA format")?;
+    // Store encoded premultiplied bytes through a linear UNORM view, even if
+    // Vulkan exposes this swapchain format through its sRGB variant.
+    let view_format = format.remove_srgb_suffix();
+    ensure!(
+        caps.alpha_modes
+            .contains(&wgpu::CompositeAlphaMode::PreMultiplied),
+        "Wayland Vulkan swapchain does not support premultiplied alpha"
+    );
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))?;
+    let mut config = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        width: state.target_width,
+        height: state.target_height,
+        present_mode: wgpu::PresentMode::Fifo,
+        alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
+        view_formats: if view_format == format {
+            vec![]
+        } else {
+            vec![view_format]
+        },
+        desired_maximum_frame_latency: 2,
+    };
+    target.configure(&device, &config);
+    let mut renderer = WgpuSpatialRenderer::new(device, queue, view_format, true)?;
     let mut glyphs = GlyphAtlas::new();
-
-    state.pool = Some(ShmDoublePool::create(
-        &shm,
-        &qh,
-        state.target_width,
-        state.target_height,
-    )?);
-
     let deadline = max_seconds
         .filter(|&s| s > 0)
         .map(|s| Instant::now() + Duration::from_secs(s));
@@ -393,18 +317,10 @@ pub fn run_wayland_shm(
             state.needs_redraw = true;
         }
 
-        // Recreate SHM pool if `xr-shell` / compositor resized the window
-        if state
-            .pool
-            .as_ref()
-            .is_none_or(|p| p.width != state.target_width || p.height != state.target_height)
-        {
-            state.pool = Some(ShmDoublePool::create(
-                &shm,
-                &qh,
-                state.target_width,
-                state.target_height,
-            )?);
+        if (config.width, config.height) != (state.target_width, state.target_height) {
+            config.width = state.target_width;
+            config.height = state.target_height;
+            target.configure(&renderer.device, &config);
             state.needs_redraw = true;
         }
 
@@ -452,19 +368,20 @@ pub fn run_wayland_shm(
                 &mut app.pending_gpu_inspect_image,
             );
 
-            let pool = state.pool.as_mut().unwrap();
-            let (_slot_idx, wl_buf, dst_bytes) = pool.acquire_slot();
-            renderer.render_offscreen_wayland_argb8888(w, h, eye, &scene, dst_bytes)?;
-
-            let wl_surf = state.surface.as_ref().unwrap();
+            let frame = target
+                .get_current_texture()
+                .context("acquire Vulkan Wayland swapchain image")?;
+            let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(view_format),
+                ..Default::default()
+            });
+            renderer.render_views(&[(&view, w, h, eye)], &scene, 0.);
             state
                 .xdg_surface
                 .as_ref()
                 .unwrap()
                 .set_window_geometry(0, 0, w as i32, h as i32);
-            wl_surf.attach(Some(wl_buf), 0, 0);
-            wl_surf.damage_buffer(0, 0, w as i32, h as i32);
-            wl_surf.commit();
+            frame.present();
             conn.flush()?;
 
             app.submitted_frames += 1;
@@ -475,12 +392,12 @@ pub fn run_wayland_shm(
         }
     }
 
-    renderer.device.poll(wgpu::Maintain::Wait);
+    drop(target);
     if let Some(s) = state.surface.take() {
         s.attach(None, 0, 0);
         s.commit();
     }
-    let _ = conn.flush();
+    conn.flush()?;
     Ok(())
 }
 
@@ -619,9 +536,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                 "wl_compositor" => {
                     state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
                 }
-                "wl_shm" => {
-                    state.shm = Some(registry.bind(name, version.min(1), qh, ()));
-                }
+                "zwp_linux_dmabuf_v1" => state.dmabuf_feedback = version >= 4,
+                "wp_linux_drm_syncobj_manager_v1" => state.explicit_sync = true,
                 "xdg_wm_base" => {
                     state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
                 }
@@ -828,25 +744,6 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
     }
 }
 
-impl Dispatch<wl_buffer::WlBuffer, usize> for WaylandState {
-    fn event(
-        state: &mut Self,
-        _: &wl_buffer::WlBuffer,
-        event: wl_buffer::Event,
-        slot_idx: &usize,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let wl_buffer::Event::Release = event {
-            if let Some(ref mut pool) = state.pool {
-                if *slot_idx < pool.slots.len() {
-                    pool.slots[*slot_idx].busy = false;
-                }
-            }
-        }
-    }
-}
-
 impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for WaylandState {
     fn event(
         _: &mut Self,
@@ -860,7 +757,5 @@ impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for Way
 }
 
 delegate_noop!(WaylandState: ignore wl_compositor::WlCompositor);
-delegate_noop!(WaylandState: ignore wl_shm::WlShm);
-delegate_noop!(WaylandState: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(WaylandState: ignore wl_surface::WlSurface);
 delegate_noop!(WaylandState: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);

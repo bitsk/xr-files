@@ -126,7 +126,7 @@ impl<'a> WindowRunner<'a> {
         };
         surface.configure(&device, &config);
 
-        let renderer = WgpuSpatialRenderer::new(device, queue, format)?;
+        let renderer = WgpuSpatialRenderer::new(device, queue, format,false)?;
         self.cursor_px = [config.width as f32 * 0.5, config.height as f32 * 0.5];
         self.gpu = Some(GpuSurfaceState {
             window,

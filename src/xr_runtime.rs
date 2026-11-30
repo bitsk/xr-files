@@ -189,7 +189,7 @@ pub fn run_openxr(
         chains.push(chain);
     }
 
-    let mut renderer = WgpuSpatialRenderer::new(wgpu_device, wgpu_queue, wgpu_format)?;
+    let mut renderer = WgpuSpatialRenderer::new(wgpu_device, wgpu_queue, wgpu_format,false)?;
     let mut glyphs = GlyphAtlas::new();
 
     let recenter_file = env::var_os("XR_APPLICATION_RECENTER_FILE").map(PathBuf::from);

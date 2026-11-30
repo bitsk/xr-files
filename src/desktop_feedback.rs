@@ -20,10 +20,9 @@ pub struct DesktopFeedback {
 
 impl DesktopFeedback {
     pub fn connect() -> Result<Self> {
-        let uid = unsafe { libc::geteuid() };
-        Self::connect_path(PathBuf::from(format!(
-            "/run/user/{uid}/xr-desktop/shell.sock"
-        )))
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .context("desktop session has no XDG_RUNTIME_DIR")?;
+        Self::connect_path(PathBuf::from(runtime).join("xr-desktop/shell.sock"))
     }
     fn connect_path(socket: PathBuf) -> Result<Self> {
         match socket.metadata() {

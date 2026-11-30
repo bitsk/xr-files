@@ -14,7 +14,7 @@ use xr_files::{
     control::{self, ControlServer},
     renderer::WgpuSpatialRenderer,
     spatial::{EyeView, Pose3D},
-    wayland_shm, window_mode, xr_runtime,
+    wayland, window_mode, xr_runtime,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,15 +157,7 @@ fn run_desktop_coexisting(
     max_seconds: Option<u64>,
 ) -> Result<()> {
     if env::var_os("WAYLAND_DISPLAY").is_some() {
-        match wayland_shm::run_wayland_shm(app, control, max_seconds) {
-            Ok(()) => return Ok(()),
-            Err(wl_err) => {
-                if env::var_os("DISPLAY").is_none() {
-                    return Err(wl_err);
-                }
-                eprintln!("Wayland SHM 通道回退至桌面窗口模式: {wl_err:#}");
-            }
-        }
+        return wayland::run_wayland(app, control, max_seconds);
     }
     window_mode::run_window(app, control)
 }

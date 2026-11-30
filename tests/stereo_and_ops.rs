@@ -17,6 +17,37 @@ use xr_files::{
 
 static GPU_TEST: Mutex<()> = Mutex::new(());
 
+fn window_renderer() -> WgpuSpatialRenderer {
+    let gpu = WgpuSpatialRenderer::new_headless().unwrap();
+    WgpuSpatialRenderer::new(gpu.device, gpu.queue, wgpu::TextureFormat::Bgra8Unorm, true).unwrap()
+}
+fn read_window(
+    renderer: &mut WgpuSpatialRenderer,
+    w: u32,
+    h: u32,
+    eye: EyeView,
+    scene: &xr_files::app::FrameScene,
+) -> Vec<u8> {
+    let texture = renderer.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("window test capture"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: renderer.target_format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    renderer.render_views(&[(&view, w, h, eye)], scene, 0.);
+    xr_files::renderer::readback_texture_rgba(&renderer.device, &renderer.queue, &texture, w, h)
+        .unwrap()
+}
+
 #[test]
 fn wgpu_stereo_workbench_and_treemap3d_render_distinct_parallax_pixels() {
     let _gpu = GPU_TEST.lock().unwrap();
@@ -242,7 +273,7 @@ fn windowless_ornaments_leave_outer_corners_transparent_in_wayland_argb8888() {
     app.set_embedded_panel(true);
     std::thread::sleep(Duration::from_millis(60));
 
-    let mut renderer = WgpuSpatialRenderer::new_headless().expect("headless wgpu");
+    let mut renderer = window_renderer();
     let mut glyphs = GlyphAtlas::new();
     let (w, h) = (640u32, 300u32);
     let eye = SpatialFilesApp::embedded_eye(w, h);
@@ -253,10 +284,7 @@ fn windowless_ornaments_leave_outer_corners_transparent_in_wayland_argb8888() {
         &mut app.pending_gpu_inspect_image,
     );
 
-    let mut argb = vec![0u8; (w * h * 4) as usize];
-    renderer
-        .render_offscreen_wayland_argb8888(w, h, eye, &scene, &mut argb)
-        .expect("render wayland argb8888");
+    let argb = read_window(&mut renderer, w, h, eye, &scene);
 
     assert!(app.quick_look_open, "file launch opens Quick Look");
     assert!(
@@ -373,7 +401,7 @@ fn constrained_layout_renders_shelf_edit_pocket_wheel_and_rotated_model() {
     let mut app = SpatialFilesApp::new(Some(tmp.clone()));
     app.set_embedded_panel(true);
     let mut glyphs = GlyphAtlas::new();
-    let mut renderer = WgpuSpatialRenderer::new_headless().expect("headless GPU");
+    let mut renderer = window_renderer();
     let eye = SpatialFilesApp::embedded_eye(1600, 900);
     let no_hands = [HandControllerInput::default(); 2];
     // Seed asynchronous previews, then use the worker's actual textures.
@@ -386,10 +414,7 @@ fn constrained_layout_renders_shelf_edit_pocket_wheel_and_rotated_model() {
             &mut app.pending_gpu_thumbs,
             &mut app.pending_gpu_inspect_image,
         );
-        let mut argb = vec![0; 1600 * 900 * 4];
-        renderer
-            .render_offscreen_wayland_argb8888(1600, 900, eye, &scene, &mut argb)
-            .unwrap();
+        let argb = read_window(&mut renderer, 1600, 900, eye, &scene);
         assert!(argb
             .chunks_exact(4)
             .all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));

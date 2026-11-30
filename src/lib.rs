@@ -10,7 +10,7 @@ pub mod renderer;
 pub mod spatial;
 pub mod treemap3d;
 mod wake;
-pub mod wayland_shm;
+pub mod wayland;
 pub mod window_mode;
 pub mod xr_input;
 pub mod xr_runtime;

@@ -102,6 +102,15 @@ fn vs_solid(in: SolidVertexIn) -> SolidVertexOut {
     return out;
 }
 
+// The Wayland UNORM swapchain stores premultiplied sRGB. Compose in the
+// same encoding as the consumer, applying the transfer curve before alpha.
+override wayland_premultiplied: bool = false;
+fn output_pm(rgb:vec3<f32>,alpha:f32)->vec4<f32> {
+    if !wayland_premultiplied || alpha == 0.0 { return vec4<f32>(rgb,alpha); }
+    let linear=clamp(rgb/alpha,vec3<f32>(0.0),vec3<f32>(1.0));
+    let encoded=select(1.055*pow(linear,vec3<f32>(1.0/2.4))-0.055,12.92*linear,linear<=vec3<f32>(0.0031308));
+    return vec4<f32>(encoded*alpha,alpha);
+}
 @fragment
 fn fs_solid(in: SolidVertexOut) -> @location(0) vec4<f32> {
     let n = normalize(in.world_normal);
@@ -123,7 +132,7 @@ fn fs_solid(in: SolidVertexOut) -> @location(0) vec4<f32> {
     let rim = vec3<f32>(0.88, 0.95, 1.0) * fresnel * (0.16 + 0.30 * in.emissive);
     let final_rgb = lit + vec3<f32>(spec) + rim + in.color.rgb * in.emissive * 0.28;
     let a = clamp(in.color.a, 0.0, 1.0);
-    return vec4<f32>(final_rgb * a, a);
+    return output_pm(final_rgb * a, a);
 }
 
 // ============================================================================
@@ -213,7 +222,7 @@ fn fs_quad(in: QuadVertexOut) -> @location(0) vec4<f32> {
             discard;
         }
         let a = cov * in.fill_color.a;
-        return vec4<f32>(in.fill_color.rgb * a, a);
+        return output_pm(in.fill_color.rgb * a, a);
     }
 
     // 2. Exterior-only feathered drop shadow (`tex_kind == 4`, matching xr-shell material==4)
@@ -229,7 +238,7 @@ fn fs_quad(in: QuadVertexOut) -> @location(0) vec4<f32> {
         if a < 0.001 {
             discard;
         }
-        return vec4<f32>(in.fill_color.rgb * a, a);
+        return output_pm(in.fill_color.rgb * a, a);
     }
 
     let d = sd_rounded_box(in.local_m, in.half_extents_m, in.params.x);
@@ -245,7 +254,7 @@ fn fs_quad(in: QuadVertexOut) -> @location(0) vec4<f32> {
         if a < 0.003 {
             discard;
         }
-        return vec4<f32>(thumb_s.rgb * in.fill_color.rgb * in.fill_color.a * outer_cov, a);
+        return output_pm(thumb_s.rgb * in.fill_color.rgb * in.fill_color.a * outer_cov, a);
     }
 
     // 3b. Monochrome tintable vector SDF UI icon (`tex_kind == 5`, linear-alpha coverage)
@@ -255,7 +264,7 @@ fn fs_quad(in: QuadVertexOut) -> @location(0) vec4<f32> {
         if a < 0.003 {
             discard;
         }
-        return vec4<f32>(in.fill_color.rgb * a, a);
+        return output_pm(in.fill_color.rgb * a, a);
     }
 
     // 4. High-res Inspector image (`tex_kind == 3`)
@@ -264,7 +273,7 @@ fn fs_quad(in: QuadVertexOut) -> @location(0) vec4<f32> {
         if a < 0.003 {
             discard;
         }
-        return vec4<f32>(insp_s.rgb * in.fill_color.rgb * in.fill_color.a * outer_cov, a);
+        return output_pm(insp_s.rgb * in.fill_color.rgb * in.fill_color.a * outer_cov, a);
     }
 
     // 5. Qingkong Frosted Glass / Content Card / Pill (`tex_kind == 0`)
@@ -294,7 +303,7 @@ fn fs_quad(in: QuadVertexOut) -> @location(0) vec4<f32> {
     // Porter-Duff `rim OVER base`, masked by anti-aliased rounded SDF
     let combined_pm = rim_pm + base_pm * (1.0 - rim_alpha);
     let combined_a = clamp(rim_alpha + base_a * (1.0 - rim_alpha), 0.0, 1.0);
-    return vec4<f32>(combined_pm * outer_cov, combined_a * outer_cov);
+    return output_pm(combined_pm * outer_cov, combined_a * outer_cov);
 }
 
 fn normal_safe(v: vec3<f32>) -> vec3<f32> {

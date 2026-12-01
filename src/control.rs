@@ -7,7 +7,8 @@ use serde_json::Value;
 use std::{
     env, fs, io,
     os::unix::{
-        fs::PermissionsExt,
+        fs::{FileTypeExt, PermissionsExt},
+        io::AsRawFd,
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
@@ -47,6 +48,8 @@ struct PendingRequest {
 
 pub struct ControlServer {
     socket_path: PathBuf,
+    _owner: fs::File,
+    terminate: Arc<AtomicBool>,
     rx: Receiver<PendingRequest>,
     worker_error: Receiver<anyhow::Error>,
     stopping: Arc<AtomicBool>,
@@ -91,28 +94,37 @@ impl ControlServer {
     }
 
     pub fn bind(socket_path: &Path) -> Result<Self> {
-        if let Some(parent) = socket_path.parent() {
-            fs::create_dir_all(parent)?;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        let parent = socket_path
+            .parent()
+            .context("control socket needs a directory")?;
+        fs::create_dir_all(parent)?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        // Retain ownership through the listener's shutdown and pathname removal.
+        let owner = fs::File::open(parent)?;
+        if unsafe { libc::flock(owner.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
+            return Err(io::Error::last_os_error())
+                .context("acquiring xr-files control endpoint ownership");
         }
-        if socket_path.exists() {
-            match send_command(socket_path, ControlCommand::Status) {
-                Ok(_) => bail!(
-                    "xr-files control endpoint is already running: {}",
-                    socket_path.display()
-                ),
-                Err(error)
-                    if error
-                        .root_cause()
-                        .downcast_ref::<io::Error>()
-                        .is_some_and(|cause| cause.kind() == io::ErrorKind::ConnectionRefused) =>
-                {
-                    fs::remove_file(socket_path)?
-                }
-                Err(error) => {
-                    return Err(error).context("checking existing xr-files control endpoint")
+        match fs::symlink_metadata(socket_path) {
+            Ok(meta) => {
+                ensure!(
+                    meta.file_type().is_socket(),
+                    "control endpoint is not a Unix socket"
+                );
+                match UnixStream::connect(socket_path) {
+                    Ok(live) => {
+                        exchange(live, ControlCommand::Status)
+                            .context("probing active control listener")?;
+                        bail!("xr-files control endpoint is already running")
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                        fs::remove_file(socket_path)?
+                    }
+                    Err(err) => return Err(err).context("probing xr-files control endpoint"),
                 }
             }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).context("inspecting xr-files control endpoint"),
         }
         let listener = UnixListener::bind(socket_path)
             .with_context(|| format!("binding control socket {}", socket_path.display()))?;
@@ -137,6 +149,8 @@ impl ControlServer {
             })?;
         Ok(Self {
             socket_path: socket_path.to_path_buf(),
+            _owner: owner,
+            terminate: Arc::new(AtomicBool::new(false)),
             rx,
             worker_error,
             stopping,
@@ -145,9 +159,22 @@ impl ControlServer {
         })
     }
 
+    pub fn handle_termination(&self) -> Result<()> {
+        let terminate = Arc::clone(&self.terminate);
+        let wake = self.wake.clone();
+        ctrlc::set_handler(move || {
+            terminate.store(true, Ordering::Release);
+            wake.notify();
+        })
+        .context("installing xr-files termination handler")
+    }
+
     pub fn poll_and_apply(&self, app: &mut SpatialFilesApp) -> Result<bool> {
         if let Ok(error) = self.worker_error.try_recv() {
             return Err(error).context("xr-files control listener failed");
+        }
+        if self.terminate.load(Ordering::Acquire) {
+            app.request_shutdown();
         }
         let mut changed = false;
         while let Ok(request) = self.rx.try_recv() {
@@ -278,8 +305,12 @@ fn execute_command(app: &mut SpatialFilesApp, id: Value, cmd: ControlCommand) ->
 }
 
 fn send_command(socket_path: &Path, command: ControlCommand) -> Result<Reply<Value>> {
-    let mut stream = UnixStream::connect(socket_path)
+    let stream = UnixStream::connect(socket_path)
         .with_context(|| format!("connecting to {}", socket_path.display()))?;
+    exchange(stream, command)
+}
+
+fn exchange(mut stream: UnixStream, command: ControlCommand) -> Result<Reply<Value>> {
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     let request = Request {
@@ -305,16 +336,25 @@ pub fn send_raw_command(socket_path: &Path, raw_json: &str) -> Result<String> {
 
 pub fn try_forward_open_to_existing(path: &Path) -> Result<bool> {
     let socket = default_socket_path();
-    if !socket.exists() {
-        return Ok(false);
-    }
+    let stream = match UnixStream::connect(&socket) {
+        Ok(stream) => stream,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(false)
+        }
+        Err(err) => return Err(err).context("connecting to existing xr-files instance"),
+    };
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
         env::current_dir()?.join(path)
     };
-    let response = send_command(
-        &socket,
+    let response = exchange(
+        stream,
         ControlCommand::Open {
             path: absolute.to_string_lossy().into_owned(),
         },

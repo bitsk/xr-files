@@ -127,7 +127,9 @@ fn main() -> Result<()> {
         app.set_search_query(q);
     }
 
-    let ctl = Some(ControlServer::bind_default()?);
+    let server = ControlServer::bind_default()?;
+    server.handle_termination()?;
+    let ctl = Some(server);
 
     match mode {
         RunMode::Headless => run_headless(&mut app, ctl.as_ref(), max_seconds, capture_dir),

@@ -173,8 +173,15 @@ fn control_socket_executes_search_mkdir_view_and_undo() {
     fs::write(work.join("alpha.rs"), "fn main() {}\n").unwrap();
     fs::write(work.join("beta.txt"), "hello\n").unwrap();
 
+    // Never replace an unrelated file, but recover the socket of a killed owner.
+    fs::write(&sock, b"keep").unwrap();
+    assert!(ControlServer::bind(&sock).is_err());
+    assert_eq!(fs::read(&sock).unwrap(), b"keep");
+    fs::remove_file(&sock).unwrap();
+    drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
     let mut app = SpatialFilesApp::new(Some(work.clone()));
     let server = ControlServer::bind(&sock).unwrap();
+    assert!(ControlServer::bind(&sock).is_err());
 
     // The real socket rejects the retired bare-command wire before any app mutation.
     {

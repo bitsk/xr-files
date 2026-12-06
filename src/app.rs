@@ -168,6 +168,7 @@ enum HitAction {
     DeployPocket,
     ClearPocket,
     QuickLookClose,
+    SendToPhone,
     OrbitModel,
     RadialSector(usize),
     DismissRadial,
@@ -288,6 +289,7 @@ pub struct SpatialFilesApp {
     pub status_message: String,
 
     pub previewer: AsyncPreviewer,
+    phone_offer: Option<std::sync::mpsc::Receiver<bool>>,
     pub thumb_slot_by_path: HashMap<PathBuf, u32>,
     next_photo_slot: u32,
     pub pending_gpu_thumbs: Vec<(u32, MipmappedRgba)>,
@@ -380,6 +382,7 @@ impl SpatialFilesApp {
             undo_stack: Vec::new(),
             status_message: String::new(),
             previewer: AsyncPreviewer::new(),
+            phone_offer: None,
             thumb_slot_by_path: HashMap::new(),
             next_photo_slot: 0,
             pending_gpu_thumbs: Vec::new(),
@@ -961,6 +964,20 @@ impl SpatialFilesApp {
         hands: &[HandControllerInput; 2],
         glyphs: &mut GlyphAtlas,
     ) -> FrameScene {
+        if let Some(rx) = &self.phone_offer {
+            match rx.try_recv() {
+                Ok(true) => {
+                    self.status_message = "请在头显批准发送".into();
+                    self.phone_offer = None;
+                }
+                Ok(false) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.status_message = "手机未连接、文件不可用或正在等待审批".into();
+                    self.phone_offer = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
         self.step_at(eyes, hands, glyphs, Instant::now())
     }
 
@@ -1581,6 +1598,16 @@ impl SpatialFilesApp {
             }
             HitAction::ClearPocket => {
                 self.drop_pocket.clear();
+            }
+            HitAction::SendToPhone => {
+                if let Some(i) = self.primary_selected.filter(|_| self.phone_offer.is_none()) {
+                    let path = self.all_entries[i].path.clone();
+                    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                    self.phone_offer = Some(rx);
+                    std::thread::spawn(move || {
+                        let _ = tx.send(offer_phone_file(&path).is_ok());
+                    });
+                }
             }
             HitAction::QuickLookClose => {
                 self.quick_look_open = false;
@@ -2606,6 +2633,32 @@ impl SpatialFilesApp {
             HitAction::QuickLookClose,
             false,
         );
+        if entry.kind != FileKind::Directory
+            && !entry.is_symlink
+            && entry.size <= 8 * 1024 * 1024
+            && self.current_location != TRASH_URI
+        {
+            self.emit_orb(
+                scene,
+                &panel,
+                [0.39, -0.245, 0.020],
+                0.076,
+                UiIcon::UpArrow,
+                HitAction::SendToPhone,
+                false,
+            );
+            push_panel_text_centered(
+                &mut scene.quads,
+                &panel,
+                [0.39, -0.299, 0.025],
+                "发送到手机",
+                0.018,
+                0.13,
+                col_ink_navy(),
+                FontWeight::Bold,
+                glyphs,
+            );
+        }
         for (x, icon, action) in [
             (
                 -0.27,
@@ -3128,6 +3181,27 @@ fn push_hologram_mesh(
             emissive: 0.16,
         });
     }
+}
+
+fn offer_phone_file(path: &Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").context("no session")?;
+    let mut socket = UnixStream::connect(PathBuf::from(runtime).join("xr-synapse/phone.sock"))?;
+    socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+    serde_json::to_writer(
+        &mut socket,
+        &serde_json::json!({"op":"send_file","selected":path}),
+    )?;
+    socket.write_all(b"\n")?;
+    let mut reply = String::new();
+    BufReader::new(socket).read_line(&mut reply)?;
+    anyhow::ensure!(
+        serde_json::from_str::<serde_json::Value>(&reply)?["ok"] == true,
+        "file unavailable"
+    );
+    Ok(())
 }
 
 #[cfg(test)]

@@ -19,6 +19,10 @@ use wayland_client::{
     protocol::{wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface},
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
 };
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3::ZwpTextInputManagerV3,
+    zwp_text_input_v3::{self as text_input, ZwpTextInputV3},
+};
 use wayland_protocols::xdg::{
     decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
     shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
@@ -33,6 +37,88 @@ const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
 const BTN_SIDE: u32 = 0x113;
 const BTN_EXTRA: u32 = 0x114;
+
+#[derive(Default)]
+struct TextEdit {
+    before: u32,
+    after: u32,
+    commit: String,
+    preedit: String,
+}
+
+enum Input {
+    Key { code: u32, ctrl: bool, shift: bool },
+    Edit(TextEdit),
+    Leave,
+}
+
+#[derive(Default)]
+struct Ime {
+    manager: Option<ZwpTextInputManagerV3>,
+    input: Option<ZwpTextInputV3>,
+    focused: bool,
+    field: Option<PromptMode>,
+    surrounding: String,
+    size: [u32; 2],
+    composing: bool,
+    serial: u32,
+    defer_update: bool,
+    pending: TextEdit,
+}
+
+impl Ime {
+    fn sync(&mut self, app: &SpatialFilesApp, size: [u32; 2], external_change: bool) {
+        let Some(input) = &self.input else { return };
+        if !self.focused || self.defer_update {
+            return;
+        }
+        // Typing without an explicit prompt starts a search.
+        let field = app.prompt_mode.unwrap_or(PromptMode::Search);
+        let cancelled = external_change && self.composing && app.preedit.is_empty();
+        self.composing = !app.preedit.is_empty();
+        let changed = self.field != Some(field) || cancelled;
+        if changed {
+            if self.field.is_some() {
+                input.disable();
+                input.commit();
+                self.serial = self.serial.wrapping_add(1);
+            }
+            input.enable();
+            input.set_content_type(
+                text_input::ContentHint::None,
+                text_input::ContentPurpose::Normal,
+            );
+            self.field = Some(field);
+            self.pending = TextEdit::default();
+        }
+        let text = app.editing_text();
+        let mut start = text.len().saturating_sub(4000);
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        let suffix = &text[start..];
+        let resized = self.size != size;
+        if changed || resized {
+            let [x, y, w, h] = app.editor_rect(size[0], size[1]);
+            input.set_cursor_rectangle(x, y, w, h);
+            self.size = size;
+        }
+        let text_changed = self.surrounding != suffix;
+        if changed || text_changed {
+            if external_change {
+                input.set_text_change_cause(text_input::ChangeCause::Other);
+            }
+            let end = suffix.len() as i32;
+            input.set_surrounding_text(suffix.to_owned(), end, end);
+            self.surrounding.clear();
+            self.surrounding.push_str(suffix);
+        }
+        if changed || resized || text_changed {
+            input.commit();
+            self.serial = self.serial.wrapping_add(1);
+        }
+    }
+}
 
 struct WaylandState {
     compositor: Option<wl_compositor::WlCompositor>,
@@ -64,7 +150,8 @@ struct WaylandState {
     scroll_stick_y: f32,
     ctrl_down: bool,
     shift_down: bool,
-    pending_keys: Vec<u32>,
+    ime: Ime,
+    inputs: Vec<Input>,
 }
 
 impl WaylandState {
@@ -97,8 +184,40 @@ impl WaylandState {
             scroll_stick_y: 0.0,
             ctrl_down: false,
             shift_down: false,
-            pending_keys: Vec::new(),
+            ime: Ime::default(),
+            inputs: Vec::new(),
         }
+    }
+
+    fn bind_text_input(&mut self, qh: &QueueHandle<Self>) {
+        if let (Some(manager), Some(seat)) = (&self.ime.manager, &self.seat) {
+            self.ime.input = Some(manager.get_text_input(seat, qh, ()));
+        } else {
+            eprintln!("XR_FILES_IME_UNAVAILABLE: missing Wayland seat or text-input-v3 manager");
+        }
+    }
+
+    fn apply_inputs(&mut self, app: &mut SpatialFilesApp) {
+        self.needs_redraw |= !self.inputs.is_empty();
+        let mut external_change = false;
+        for event in self.inputs.drain(..) {
+            match event {
+                Input::Key { code, ctrl, shift } => {
+                    apply_evdev_key(app, code, ctrl, shift);
+                    external_change = true;
+                }
+                Input::Edit(edit) => {
+                    app.edit_text(edit.before as usize, edit.after as usize, &edit.commit);
+                    app.preedit = edit.preedit;
+                }
+                Input::Leave => app.preedit.clear(),
+            }
+        }
+        self.ime.sync(
+            app,
+            [self.target_width, self.target_height],
+            external_change,
+        );
     }
 }
 
@@ -116,6 +235,7 @@ pub fn run_wayland(
     let mut state = WaylandState::new();
     let _registry = conn.display().get_registry(&qh, ());
     event_queue.roundtrip(&mut state)?;
+    state.bind_text_input(&qh);
 
     let compositor = state
         .compositor
@@ -308,14 +428,7 @@ pub fn run_wayland(
             break;
         }
 
-        // Apply any Linux evdev keyboard events received from `xr-wayland`
-        if !state.pending_keys.is_empty() {
-            let keys = std::mem::take(&mut state.pending_keys);
-            for keycode in keys {
-                apply_evdev_key(app, keycode, state.ctrl_down, state.shift_down);
-            }
-            state.needs_redraw = true;
-        }
+        state.apply_inputs(app);
 
         if (config.width, config.height) != (state.target_width, state.target_height) {
             config.width = state.target_width;
@@ -360,6 +473,8 @@ pub fn run_wayland(
             let hands = [hand0, HandControllerInput::default()];
             let eyes = [eye, eye];
             let scene = app.step_and_build_scene(&eyes, &hands, &mut glyphs);
+            // A pointer action may have changed the active editor.
+            state.ime.sync(app, [w, h], true);
             feedback.emit(app.take_haptics())?;
 
             renderer.sync_textures(
@@ -393,6 +508,9 @@ pub fn run_wayland(
     }
 
     drop(target);
+    if let Some(input) = state.ime.input.take() {
+        input.destroy();
+    }
     if let Some(s) = state.surface.take() {
         s.attach(None, 0, 0);
         s.commit();
@@ -450,14 +568,13 @@ fn apply_evdev_key(app: &mut SpatialFilesApp, key: u32, ctrl: bool, shift: bool)
         } // KEY_TAB
         28 | 96 => app.commit_prompt(),                             // KEY_ENTER / KPENTER
         60 => {
-            if let Some(idx) = app.primary_selected {
-                app.prompt_mode = Some(PromptMode::Rename);
-                app.prompt_buffer = app.all_entries[idx].name.clone();
+            if app.primary_selected.is_some() {
+                app.start_prompt(PromptMode::Rename);
             }
         } // KEY_F2
         104 => app.step_page(-1),                                   // KEY_PAGEUP
         109 => app.step_page(1),                                    // KEY_PAGEDOWN
-        111 => {
+        111 if app.prompt_mode.is_none() && app.preedit.is_empty() => {
             let _ = app.trash_or_restore_selected();
         } // KEY_DELETE
         _ => {
@@ -547,6 +664,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                 "wl_seat" => {
                     let seat: wl_seat::WlSeat = registry.bind(name, version.min(8), qh, ());
                     state.seat = Some(seat);
+                }
+                "zwp_text_input_manager_v3" => {
+                    state.ime.manager = Some(registry.bind(name, 1, qh, ()));
                 }
                 _ => {}
             }
@@ -727,7 +847,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
                 match key {
                     29 | 97 => state.ctrl_down = down,
                     42 | 54 => state.shift_down = down,
-                    _ if down => state.pending_keys.push(key),
+                    _ if down => state.inputs.push(Input::Key {
+                        code: key,
+                        ctrl: state.ctrl_down,
+                        shift: state.shift_down,
+                    }),
                     _ => {}
                 }
             }
@@ -744,6 +868,67 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
     }
 }
 
+impl Dispatch<ZwpTextInputV3, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &ZwpTextInputV3,
+        event: text_input::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.text_event(event);
+    }
+}
+
+impl WaylandState {
+    fn text_event(&mut self, event: text_input::Event) {
+        use text_input::Event;
+        let ime = &mut self.ime;
+        match event {
+            Event::Enter { surface } => {
+                ime.focused = self.surface.as_ref() == Some(&surface);
+                ime.field = None;
+                ime.defer_update = false;
+            }
+            Event::Leave { .. } => {
+                ime.focused = false;
+                ime.pending = TextEdit::default();
+                self.inputs.push(Input::Leave);
+            }
+            _ if !ime.focused => {}
+            Event::CommitString { text } => {
+                ime.pending.commit = text.unwrap_or_else(String::new);
+            }
+            Event::PreeditString {
+                text, cursor_end, ..
+            } => {
+                let mut preview = text.unwrap_or_else(String::new);
+                let cursor = cursor_end as usize;
+                if !preview.is_empty() && preview.is_char_boundary(cursor) {
+                    preview.insert(cursor, '│');
+                }
+                ime.pending.preedit = preview;
+            }
+            Event::DeleteSurroundingText {
+                before_length,
+                after_length,
+            } => {
+                ime.pending.before = before_length;
+                ime.pending.after = after_length;
+            }
+            Event::Done { serial } => {
+                ime.defer_update = serial != ime.serial;
+                self.inputs
+                    .push(Input::Edit(std::mem::take(&mut ime.pending)));
+            }
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(WaylandState: ignore ZwpTextInputManagerV3);
+
 impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for WaylandState {
     fn event(
         _: &mut Self,
@@ -759,3 +944,82 @@ impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for Way
 delegate_noop!(WaylandState: ignore wl_compositor::WlCompositor);
 delegate_noop!(WaylandState: ignore wl_surface::WlSurface);
 delegate_noop!(WaylandState: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::xrui_tests::Fixture;
+    use text_input::Event;
+
+    #[test]
+    fn compose_search_then_rename_in_keyboard_order() {
+        let fixture = Fixture::new();
+        std::fs::write(fixture.0.join("文档旧"), "original").unwrap();
+        let mut app = fixture.app();
+        let mut state = WaylandState::new();
+        state.ime.focused = true;
+        state.text_event(Event::PreeditString {
+            text: Some("wen".into()),
+            cursor_begin: 3,
+            cursor_end: 3,
+        });
+        state.apply_inputs(&mut app);
+        assert!(app.preedit.is_empty());
+        state.text_event(Event::Done { serial: 0 });
+        state.apply_inputs(&mut app);
+        assert_eq!(app.preedit, "wen│");
+        assert!(app.search_query.is_empty());
+        state.text_event(Event::CommitString {
+            text: Some("文件".into()),
+        });
+        state.text_event(Event::Done { serial: 0 });
+        state.inputs.push(Input::Key {
+            code: 14,
+            ctrl: false,
+            shift: false,
+        });
+        state.text_event(Event::CommitString {
+            text: Some("档".into()),
+        });
+        state.text_event(Event::Done { serial: 0 });
+        state.apply_inputs(&mut app);
+        assert_eq!(app.search_query, "文档");
+        assert!(app.preedit.is_empty());
+
+        apply_evdev_key(&mut app, 60, false, false);
+        state.text_event(Event::DeleteSurroundingText {
+            before_length: 3,
+            after_length: 0,
+        });
+        state.text_event(Event::CommitString {
+            text: Some("新版".into()),
+        });
+        state.text_event(Event::Done { serial: 0 });
+        state.apply_inputs(&mut app);
+        assert_eq!(app.prompt_buffer, "文档新版");
+        assert_eq!(app.search_query, "文档");
+        app.commit_prompt();
+        assert_eq!(
+            std::fs::read_to_string(fixture.0.join("文档新版")).unwrap(),
+            "original"
+        );
+    }
+
+    #[test]
+    fn composition_cannot_commit_a_folder_or_split_a_utf8_character() {
+        let fixture = Fixture::new();
+        let mut app = fixture.app();
+        app.start_prompt(PromptMode::NewFolder);
+        app.preedit = "mu│".into();
+        app.commit_prompt();
+        assert_eq!(app.prompt_mode, Some(PromptMode::NewFolder));
+        assert!(!fixture.0.join("新建文件夹").exists());
+        app.preedit.clear();
+        app.edit_text(1, 0, "录");
+        assert_eq!(app.prompt_buffer, "新建文件夹");
+        app.edit_text(9, 0, "目录");
+        assert_eq!(app.prompt_buffer, "新建目录");
+        app.commit_prompt();
+        assert!(fixture.0.join("新建目录").is_dir());
+    }
+}

@@ -265,7 +265,10 @@ fn execute_command(app: &mut SpatialFilesApp, id: Value, cmd: ControlCommand) ->
                     bail!("目标路径不存在: {path}");
                 }
             }
-            ControlCommand::Search { query } => app.set_search_query(query),
+            ControlCommand::Search { query } => {
+                ensure!(!query.contains('\0'), "搜索内容不能包含空字符");
+                app.set_search_query(query);
+            }
             ControlCommand::SetView { view } => app.set_view_mode(view),
             ControlCommand::Mkdir { name } => {
                 app.create_folder_named(&name)?;

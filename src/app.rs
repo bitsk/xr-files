@@ -33,6 +33,7 @@ use xr_app_sdk::{
 
 pub const CARDS_PER_PAGE: usize = 6;
 const GRID_COLS: usize = 3;
+const EDIT_TEXT_Z: f32 = 0.032;
 pub const CARD_TITLE_M: f32 = 0.033;
 pub const HIT_SLOP_RAD: f32 = 0.056; // 3.2 degree magnetic capture cone
 
@@ -281,6 +282,7 @@ pub struct SpatialFilesApp {
     pub search_query: String,
     pub prompt_mode: Option<PromptMode>,
     pub prompt_buffer: String,
+    pub(crate) preedit: String,
 
     pub bookmarks: Vec<Bookmark>,
     pub volumes: Vec<StorageVolume>,
@@ -376,6 +378,7 @@ impl SpatialFilesApp {
             search_query: String::new(),
             prompt_mode: None,
             prompt_buffer: String::new(),
+            preedit: String::new(),
             bookmarks: fs_ops::discover_bookmarks(),
             volumes: fs_ops::discover_volumes(),
             clipboard: None,
@@ -788,22 +791,60 @@ impl SpatialFilesApp {
     }
 
     pub fn handle_key_text(&mut self, text: &str) {
-        for ch in text.chars() {
-            if ch.is_control() {
-                continue;
-            }
-            if self.prompt_mode.is_none() {
-                self.prompt_mode = Some(PromptMode::Search);
-                self.prompt_buffer = self.search_query.clone();
-            }
-            self.prompt_buffer.push(ch);
-            if self.prompt_mode == Some(PromptMode::Search) {
-                self.set_search_query(self.prompt_buffer.clone());
-            }
+        self.edit_text(0, 0, text);
+    }
+
+    pub(crate) fn editing_text(&self) -> &str {
+        if self.prompt_mode.is_some() {
+            &self.prompt_buffer
+        } else {
+            &self.search_query
+        }
+    }
+
+    /// Project the header's editing area into Wayland surface coordinates for the IME popup.
+    pub(crate) fn editor_rect(&self, width: u32, height: u32) -> [i32; 4] {
+        let eye = Self::embedded_eye(width, height);
+        let panel = self.main_pose(&[eye; 2]);
+        let rect = Header::new(!self.undo_stack.is_empty()).edit_text;
+        let [x, y, z] = vec3_sub(local_world(&panel, rect.at(EDIT_TEXT_Z)), eye.position);
+        let scale_x = width as f32 / (-2.0 * z * eye.fov[1].tan());
+        let scale_y = height as f32 / (-2.0 * z * eye.fov[2].tan());
+        [
+            (width as f32 * 0.5 + (x - rect.size[0] * 0.5) * scale_x).round() as i32,
+            (height as f32 * 0.5 - (y + rect.size[1] * 0.5) * scale_y).round() as i32,
+            (rect.size[0] * scale_x).round() as i32,
+            (rect.size[1] * scale_y).round() as i32,
+        ]
+    }
+
+    // All three editors have an end-of-line caret. Wayland deletion sizes are UTF-8 bytes.
+    pub(crate) fn edit_text(&mut self, before: usize, after: usize, text: &str) {
+        let current = self.editing_text();
+        let Some(end) = current.len().checked_sub(before) else {
+            return;
+        };
+        if after != 0 || !current.is_char_boundary(end) {
+            return;
+        }
+        let mut chars = text.chars().filter(|ch| !ch.is_control()).peekable();
+        if before == 0 && chars.peek().is_none() {
+            return;
+        }
+        if self.prompt_mode.is_none() {
+            self.start_prompt(PromptMode::Search);
+        }
+        self.prompt_buffer.truncate(end);
+        self.prompt_buffer.extend(chars);
+        if self.prompt_mode == Some(PromptMode::Search) {
+            self.set_search_query(self.prompt_buffer.clone());
         }
     }
 
     pub fn handle_backspace(&mut self) {
+        if !self.preedit.is_empty() {
+            return;
+        }
         if self.prompt_mode.is_some() {
             self.prompt_buffer.pop();
             if self.prompt_mode == Some(PromptMode::Search) {
@@ -819,6 +860,9 @@ impl SpatialFilesApp {
     }
 
     pub fn commit_prompt(&mut self) {
+        if !self.preedit.is_empty() {
+            return;
+        }
         let Some(mode) = self.prompt_mode.take() else {
             self.open_selected(false);
             return;
@@ -847,6 +891,10 @@ impl SpatialFilesApp {
     }
 
     pub fn cancel_modals(&mut self) {
+        if !self.preedit.is_empty() {
+            self.preedit.clear();
+            return;
+        }
         if self.radial_menu.take().is_some() {
             return;
         }
@@ -1510,7 +1558,8 @@ impl SpatialFilesApp {
         }
     }
 
-    fn start_prompt(&mut self, mode: PromptMode) {
+    pub(crate) fn start_prompt(&mut self, mode: PromptMode) {
+        self.preedit.clear();
         self.quick_look_open = false;
         self.prompt_mode = Some(mode);
         self.prompt_buffer = match mode {
@@ -1577,6 +1626,7 @@ impl SpatialFilesApp {
             HitAction::PromptBackspace => self.handle_backspace(),
             HitAction::PromptCommit => self.commit_prompt(),
             HitAction::PromptCancel => {
+                self.preedit.clear();
                 self.prompt_mode = None;
             }
             HitAction::InspectorOpen => self.open_selected(
@@ -1858,13 +1908,18 @@ impl SpatialFilesApp {
             col_card_surface(),
             col_rim_luminous(),
         );
-        if self.prompt_mode.is_some() {
+        if self.prompt_mode.is_some() || !self.preedit.is_empty() {
+            let caret = if self.preedit.is_empty() {
+                "│"
+            } else {
+                &self.preedit
+            };
             push_text_in_rect(
                 &mut scene.quads,
                 panel,
                 header.edit_text,
-                0.032,
-                &format!("{}│", self.prompt_buffer),
+                EDIT_TEXT_Z,
+                &format!("{}{caret}", self.editing_text()),
                 0.036,
                 col_ink_navy(),
                 FontWeight::Bold,
@@ -3205,16 +3260,16 @@ fn offer_phone_file(path: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod xrui_tests {
+pub(crate) mod xrui_tests {
     use super::*;
     use std::{
         fs,
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    struct Fixture(PathBuf);
+    pub(crate) struct Fixture(pub(crate) PathBuf);
     impl Fixture {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
                 "xr-files-spatial-{}-{}",
                 std::process::id(),
@@ -3226,7 +3281,7 @@ mod xrui_tests {
             fs::create_dir_all(&path).unwrap();
             Self(path)
         }
-        fn app(&self) -> SpatialFilesApp {
+        pub(crate) fn app(&self) -> SpatialFilesApp {
             let mut app = SpatialFilesApp::new(Some(self.0.clone()));
             app.set_embedded_panel(true);
             app

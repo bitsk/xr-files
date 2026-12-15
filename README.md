@@ -10,7 +10,7 @@ openKylin XR 的原生三维空间文件管理器，用于替代传统 2D 平面
    - 256² 图标与卡片缩略图、512² Quick Look 纹理、最高 96px 字形光栅及 SIMD mipmap。没有整窗底板、Hero 横幅或常驻右栏；文件夹悬停异步展开最多三张扇形子项预览。
    - 3D 体积星图保留为按需切换视图。HyperSpace 为本应用取消矩形外沿和阴影，继续提供统一拖拽、缩放、弯折、最小化与关闭。
 
-2. **跨平台硬件 SIMD 加速 (`crates/xr-app-sdk/src/simd.rs`)**
+2. **跨平台硬件 SIMD 加速 (`../xr-protocols/app-sdk/src/simd.rs`)**
    - 自动按目标架构启用 `x86_64` **AVX2 / SSE2**、`aarch64` **NEON**，并提供 `riscv64` 精确标量回退：
      - **SoA 三维射线包围盒批量求交 (`SoaAabbBatch`)**：8 路/4 路并行求交，内置 `3.2°` 远场动态热区容差，并严格遵循 `AUDIT-01` 同平面真实几何命中绝对优先于扩展热区。
      - **SIMD 大小写折叠子串与边界模糊匹配**：极速过滤与排序海量目录条目。
@@ -29,7 +29,7 @@ openKylin XR 的原生三维空间文件管理器，用于替代传统 2D 平面
 
 ## 构建、测试与打包
 
-在 Lumen 的 `lumen/l2-app-dmabuf` 外部工作树构建。应用共享库来自本工作区的 `crates/xr-app-sdk`。`xr-protocols` 和 `xr-component-ipc` 分别来自相邻 `../xr-shell/protocols` 和 `../xr-shell/component-ipc`，使用 Lumen `ROADMAP.json` 锁定的 `lumen/l1-convergence` 提交。窗口着色器使用 WGSL，字形使用纯 Rust 的 `ab_glyph`。
+在 Lumen 统一工作区的 `xr-files` 目录构建。`xr-app-sdk`、`xr-protocols` 和 `xr-component-ipc` 均来自相邻的 `../xr-protocols` 仓库。窗口着色器使用 WGSL，字形使用纯 Rust 的 `ab_glyph`。
 
 按 `openkylin-xr-1.0-lumen/prototypes/README.md` 准备统一的 vendor 快照，将 `LUMEN_BUILD_ROOT` 指向源码树外的持久磁盘构建目录。在 xr-files 工作树执行
 
@@ -47,7 +47,7 @@ ARM64 产物还需锁定的目标 sysroot、Wayland 开发库和交叉链接器�
 cargo --config "$LUMEN_BUILD_ROOT/vendor.toml" build --workspace --offline --locked --release --target aarch64-unknown-linux-gnu
 ```
 
-通过 `xr-image-tools` 打包时，使用包含本次应用和协议提交的 Lumen 组件锁，输出到 `$LUMEN_BUILD_ROOT` 下的包目录，并传入 `XR_CARGO_TARGET_DIR="$CARGO_TARGET_DIR"`。
+通过 `xr-image-tools` 单独打包时，使用 `--series lumen --profile files --only xr-files` 选择 Lumen 组件锁中的应用和协议提交。输出目录放在源码工作区外，传入 `XR_CARGO_TARGET_DIR="$CARGO_TARGET_DIR"`。
 
 测试包含径向拨盘/长按取消、防抖锁、跨目录暂存投放与撤销、异步目录透视、模型手腕旋转、热区/字号、真实离屏双目视差，以及 Argb8888 四角透明和全帧预乘不变量。可设置 `XR_FILES_TEST_CAPTURE_DIR` 导出 GPU 测试图；这些离屏结果不代替实机扫描输出或佩戴验收。
 
@@ -72,7 +72,7 @@ xr-files ctl '{"op":"undo"}'
 xr-files ctl '{"op":"quit"}'
 ```
 
-Lumen L2 应用生产者分支将 SIMD 批量射线求交、预乘 RGBA Mipmap、字形图集和六扇区轮盘几何集中到工作区的 [`xr-app-sdk`](crates/xr-app-sdk)。应用直接消费该 crate，原 `src/simd.rs` 与 `src/text.rs` 已移除；轮盘绘制与命中使用同一份扇区定义。
+应用通过 `xr-app-sdk` 共享 SIMD 批量射线求交、预乘 RGBA Mipmap、字形图集和六扇区轮盘几何。轮盘绘制与命中使用同一份扇区定义。
 
 控制 socket 统一使用 `xr-app-control.v1`，仅接收有界、换行结束的 JSON envelope：
 
@@ -87,3 +87,5 @@ CLI 接收上面的简短应用命令并包装为此 envelope。回复保留同�
 在同一 XDG 会话设置 `WAYLAND_DISPLAY` 并启动 `xr-files --window`。应用创建 xdg-toplevel，要求窗口服务提供 `zwp_linux_dmabuf_v1` v4 的格式反馈及 `wp_linux_drm_syncobj_manager_v1`。wgpu 使用 Vulkan 将预乘 RGBA/BGRA 直接绘入交换链图像。Mesa Wayland WSI 根据合成器反馈选择格式与 modifier，导出 DMA-BUF，并提交真实 acquire/release timeline 点。窗口服务转发给合成器采样，GPU 归还缓冲后才能复用。缺少所需协议、格式或预乘透明能力会报错。
 
 桌面窗口接收该 Wayland seat 的 `wl_pointer` 和 `wl_keyboard` 事件。空间桌面负责射线命中、抓握移窗和缩放，并将指针坐标、按键和滚轮交给应用。触觉请求经同一 `XDG_RUNTIME_DIR` 下的 `xr-desktop/shell.sock` 送回 Shell。独立 OpenXR 会话直接读取手柄动作，可用 `--xr` 显式启动。
+
+Wayland 窗口获得焦点后，通过 `text-input-v3` 接收空间键盘的文本提交和 Fcitx5 的拼音预编辑。直接输入会搜索当前目录。重命名或新建文件夹时，文字进入对应编辑框。预编辑只在顶栏显示，失焦时清除，选词上屏后才更新搜索或名称。Lumen 的窗口服务需要同一会话内运行的输入法。

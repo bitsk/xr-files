@@ -448,7 +448,7 @@ fn constrained_layout_renders_shelf_edit_pocket_wheel_and_rotated_model() {
     app.prompt_mode = Some(xr_files::app::PromptMode::Search);
     app.prompt_buffer = "一个很长的中文检索条件与更多文字测试边界".into();
     capture("edit-undo", &mut app, &no_hands);
-    app.cancel_modals();
+    app.navigate_back();
     let idx = app
         .all_entries
         .iter()
@@ -476,7 +476,7 @@ fn constrained_layout_renders_shelf_edit_pocket_wheel_and_rotated_model() {
             );
         }
     }
-    app.cancel_modals();
+    app.navigate_back();
     let target = [-0.396, 1.75, -1.24];
     let input = HandControllerInput {
         active: true,

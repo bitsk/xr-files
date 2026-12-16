@@ -343,7 +343,7 @@ impl ApplicationHandler for WindowRunner<'_> {
                     Key::Named(NamedKey::Space) if self.app.prompt_mode.is_none() => {
                         self.app.toggle_quick_look()
                     }
-                    Key::Named(NamedKey::Escape) => self.app.cancel_modals(),
+                    Key::Named(NamedKey::Escape) => self.app.navigate_back(),
                     Key::Named(NamedKey::Enter) => self.app.commit_prompt(),
                     Key::Named(NamedKey::Backspace) => self.app.handle_backspace(),
                     Key::Named(NamedKey::Delete) => {

@@ -890,7 +890,12 @@ impl SpatialFilesApp {
         }
     }
 
-    pub fn cancel_modals(&mut self) {
+    pub fn navigate_back(&mut self) {
+        self.press_hold = [None, None];
+        self.recent_stable_hover = [None, None];
+        if self.drag_session.take().is_some() || self.holo_orbit_drag.take().is_some() {
+            return;
+        }
         if !self.preedit.is_empty() {
             self.preedit.clear();
             return;
@@ -910,7 +915,16 @@ impl SpatialFilesApp {
             self.set_search_query(String::new());
             return;
         }
-        self.navigate_up();
+        if let Some(previous) = self.back_stack.pop() {
+            self.forward_stack
+                .push(std::mem::replace(&mut self.current_location, previous));
+            self.page = 0;
+            self.reload_directory();
+        } else {
+            // A parent reached from the launch directory must not reopen its child on Back.
+            self.navigate_up();
+            self.back_stack.clear();
+        }
     }
 
     fn selected_paths(&self) -> Vec<PathBuf> {
@@ -1149,6 +1163,13 @@ impl SpatialFilesApp {
         now: Instant,
         dt: f32,
     ) {
+        if hands
+            .iter()
+            .any(|ctrl| ctrl.active && ctrl.back_just_pressed)
+        {
+            self.navigate_back();
+            return;
+        }
         for (h, ctrl) in hands.iter().copied().enumerate() {
             let down = ctrl.trigger_pressed && !self.prev_trigger[h];
             let up = !ctrl.trigger_pressed && self.prev_trigger[h];
@@ -1171,10 +1192,6 @@ impl SpatialFilesApp {
                 if self.holo_orbit_drag.as_ref().is_some_and(|d| d.0 == h) {
                     self.holo_orbit_drag = None;
                 }
-                continue;
-            }
-            if ctrl.back_just_pressed {
-                self.cancel_modals();
                 continue;
             }
             if ctrl.thumb_click_just_pressed {
@@ -1609,17 +1626,7 @@ impl SpatialFilesApp {
                 self.quick_look_open = true;
             }
             HitAction::NavigateLocation(path) => self.navigate_to(path),
-            HitAction::NavigateBack => {
-                if let Some(previous) = self.back_stack.pop() {
-                    self.forward_stack.push(self.current_location.clone());
-                    self.current_location = previous;
-                    self.quick_look_open = false;
-                    self.page = 0;
-                    self.reload_directory();
-                } else {
-                    self.navigate_up();
-                }
-            }
+            HitAction::NavigateBack => self.navigate_back(),
             HitAction::ToggleView(mode) => self.set_view_mode(mode),
             HitAction::PageDelta(delta) => self.step_page(delta),
             HitAction::StartPrompt(mode) => self.start_prompt(mode),
@@ -3327,6 +3334,25 @@ pub(crate) mod xrui_tests {
     }
 
     #[test]
+    fn back_cancels_edit_before_restoring_a_sibling_directory() {
+        let fixture = Fixture::new();
+        let mut app = fixture.app();
+        for name in ["one", "two"] {
+            let dir = fixture.0.join(name);
+            fs::create_dir(&dir).unwrap();
+            app.navigate_to(dir.to_string_lossy());
+        }
+        app.prompt_mode = Some(PromptMode::Rename);
+        app.preedit = "文".into();
+        app.navigate_back();
+        assert!(app.preedit.is_empty() && app.prompt_mode.is_some());
+        app.navigate_back();
+        assert!(app.prompt_mode.is_none() && app.current_location.ends_with("two"));
+        app.navigate_back();
+        assert!(app.current_location.ends_with("one"));
+    }
+
+    #[test]
     fn radial_marking_menu_flick_and_release_executes_target_sector() {
         let fixture = Fixture::new();
         fs::write(
@@ -3361,7 +3387,7 @@ pub(crate) mod xrui_tests {
         input.secondary_pressed = false;
         tick(&mut app, input, &mut glyphs, base, 120);
         assert!(app.quick_look_open && app.radial_menu.is_none());
-        app.cancel_modals();
+        app.navigate_back();
         tick(
             &mut app,
             HandControllerInput::default(),
@@ -3570,7 +3596,7 @@ pub(crate) mod xrui_tests {
             80,
         );
         assert_eq!(app.holo_yaw_pitch, orientation);
-        app.cancel_modals();
+        app.navigate_back();
         assert!(!app.quick_look_open);
     }
 

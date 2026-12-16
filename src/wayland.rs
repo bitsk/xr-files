@@ -556,7 +556,7 @@ fn apply_evdev_key(app: &mut SpatialFilesApp, key: u32, ctrl: bool, shift: bool)
     }
 
     match key {
-        1 => app.cancel_modals(),                                   // KEY_ESC
+        1 => app.navigate_back(),                                   // KEY_ESC
         14 => app.handle_backspace(),                               // KEY_BACKSPACE
         57 if app.prompt_mode.is_none() => app.toggle_quick_look(), // Space
         15 => {
